@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 
 /// 字号下限/上限：再小看不清，再大一行放不下几个字。
 pub const FONT_MIN: i32 = 18;
+/// 水平偏移的绝对值上限（逻辑像素）
+pub const OFFSET_LIMIT: i32 = 3840;
 pub const FONT_MAX: i32 = 72;
 
 pub const MODE_LYRICS: &str = "lyrics";
@@ -91,6 +93,10 @@ pub struct FloatStyle {
     pub lines: usize,
     /// 歌词模式每条停留多久（毫秒）
     pub hold_ms: i64,
+    /// 锁定 = 鼠标穿透（默认）。解锁后浮层接管那条带子里的鼠标，可以拖着挪位置。
+    pub locked: bool,
+    /// 水平偏移（逻辑像素）：拖动时改它，文字以屏宽中心 + 偏移为居中点
+    pub offset_x: i32,
 }
 
 impl Default for FloatStyle {
@@ -108,6 +114,8 @@ impl Default for FloatStyle {
             top_percent: 42.0,
             lines: 2,
             hold_ms: 6000,
+            locked: true,
+            offset_x: 0,
         }
     }
 }
@@ -167,6 +175,8 @@ impl FloatStyle {
         self.top_percent = clamp_f64(self.top_percent, 0.0, 95.0, 42.0);
         self.lines = self.lines.clamp(1, 4);
         self.hold_ms = self.hold_ms.clamp(800, 30_000);
+        // 8K 屏也够用了：再大就说明是坏数据
+        self.offset_x = self.offset_x.clamp(-OFFSET_LIMIT, OFFSET_LIMIT);
     }
 
     pub fn is_lyrics(&self) -> bool {

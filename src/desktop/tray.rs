@@ -14,7 +14,8 @@ use crate::desktop::float_style::{
 
 pub struct Tray {
     pub visible: Arc<AtomicBool>,
-    /// 鼠标穿透：开启后点击直接落到下层窗口，悬浮层只负责显示
+    /// X11 回退路径的鼠标穿透开关。Wayland 路径改用样式里的 `locked`：
+    /// 锁定 = 穿透（默认），解锁 = 那条带子接住鼠标、可以拖着挪位置。
     pub pass_through: Arc<AtomicBool>,
     /// 「测试弹幕」按钮的计数器：绘制线程看到它变化就画一条样例
     pub test_ping: Arc<AtomicU64>,
@@ -239,11 +240,37 @@ impl ksni::Tray for Tray {
             }
             .into(),
             StandardItem {
+                label: if style.locked {
+                    "解锁：拖动调整位置".into()
+                } else {
+                    "锁定：恢复鼠标穿透".into()
+                },
+                visible: self.style_enabled,
+                activate: Box::new(|this: &mut Self| {
+                    this.patch(|style| style.locked = !style.locked);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "位置复位（水平居中 · 42%）".into(),
+                visible: self.style_enabled,
+                activate: Box::new(|this: &mut Self| {
+                    this.patch(|style| {
+                        style.offset_x = 0;
+                        style.top_percent = 42.0;
+                    });
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
                 label: if self.pass_through.load(Ordering::SeqCst) {
                     "鼠标穿透：已开启（点击关闭，才能拖动窗口）".into()
                 } else {
                     "鼠标穿透：已关闭（点击开启，不挡操作）".into()
                 },
+                visible: !self.style_enabled,
                 activate: Box::new(|this: &mut Self| {
                     let next = !this.pass_through.load(Ordering::SeqCst);
                     this.pass_through.store(next, Ordering::SeqCst);

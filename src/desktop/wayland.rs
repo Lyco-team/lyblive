@@ -6,6 +6,10 @@
 //! 观感（字号/字体/颜色/描边/模式/位置）来自 [`FloatStyle`]，绘制线程按文件 mtime
 //! 热重载，托盘里点一下立刻生效。
 //!
+//! 拖动：默认 `locked = true` → 输入区域为空，鼠标完全穿透。托盘里解锁后把输入区域
+//! 铺满整条带子，按下左键就能拖着挪位置（纵向改 top_percent、横向改 offset_x），
+//! 松手写回样式文件；30 秒没动静自动锁回去，免得忘了锁导致点不到下面的窗口。
+//!
 //! 两个协议坑：
 //! 1. **必须显式 `wl_surface.damage`**：KWin 6.x 只按 damage 区域重绘 layer-shell
 //!    表面，仅 attach 新 buffer 不算脏，结果就是整层永远停在首帧（全透明）→ 看不见。
@@ -26,19 +30,22 @@ use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay_client_toolkit::reexports::calloop::EventLoop;
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::reexports::client::protocol::{
-    wl_output, wl_region, wl_seat, wl_shm, wl_surface,
+    wl_output, wl_pointer, wl_region, wl_seat, wl_shm, wl_surface,
 };
 use smithay_client_toolkit::reexports::client::{
     globals::registry_queue_init, Connection, QueueHandle,
 };
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
-    delegate_compositor, delegate_layer, delegate_output, delegate_registry, delegate_seat,
-    delegate_shm,
+    delegate_compositor, delegate_layer, delegate_output, delegate_pointer, delegate_registry,
+    delegate_seat, delegate_shm,
     output::{OutputHandler, OutputState},
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
-    seat::{Capability, SeatHandler, SeatState},
+    seat::{
+        pointer::{PointerEvent, PointerEventKind, PointerHandler, BTN_LEFT},
+        Capability, SeatHandler, SeatState,
+    },
     shell::{
         wlr_layer::{
             Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
@@ -49,13 +56,15 @@ use smithay_client_toolkit::{
     shm::{slot::SlotPool, Shm, ShmHandler},
 };
 
-use crate::desktop::float_style::FloatStyle;
+use crate::desktop::float_style::{FloatStyle, OFFSET_LIMIT};
 
 const FPS_MS: u64 = 16;
 /// 样式文件轮询：每 30 帧（≈0.5 秒）看一次 mtime。人点完菜单到看见变化就是这个延迟。
 const STYLE_POLL_TICKS: u64 = 30;
 /// 队列上限：房间爆火时别让内存无限长
 const MAX_FLIGHTS: usize = 64;
+/// 解锁（可拖动）之后多久没动静就自动锁回穿透，避免忘了锁导致点不到下面的窗口
+const AUTO_LOCK: Duration = Duration::from_secs(45);
 /// 屏幕尺寸未知时的兜底（1440x900 = 本机 eDP-1 的逻辑尺寸）
 const FALLBACK_SCREEN: (i32, i32) = (1440, 900);
 
@@ -111,6 +120,32 @@ struct App {
     /// 需要重画：歌词模式画面是静止的，没有新内容就完全不用重绘（省 CPU/电）
     dirty: bool,
     last_visible: bool,
+    /// layer surface 的输入区域：锁定时清空（穿透），解锁时铺满整条带子（可拖）
+    region: wl_region::WlRegion,
+    region_filled: bool,
+    pointer: Option<wl_pointer::WlPointer>,
+    drag: Option<Drag>,
+    /// 解锁时刻 / 上次拖动时刻：配合 [`AUTO_LOCK`] 自动锁回
+    unlocked_at: Instant,
+}
+
+/// 一次拖动：记下按下的位置和当时的样式值，移动时按增量算新值。
+struct Drag {
+    start: (f64, f64),
+    offset_x: i32,
+    top_percent: f64,
+}
+
+/// 拖动增量 → 新样式值（纯函数，便于单测）。
+///
+/// `dx` 改横向偏移（夹在 ±[`OFFSET_LIMIT`] 内），`dy` 按屏高换算成百分比：
+/// 逻辑坐标下 1px = `100 / screen_height` 个百分点。
+fn drag_to(base: (i32, f64), dx: f64, dy: f64, screen_height: i32) -> (i32, f64) {
+    let limit = OFFSET_LIMIT as f64;
+    let screen = screen_height.max(1) as f64;
+    let offset_x = (base.0 as f64 + dx).round().clamp(-limit, limit) as i32;
+    let top_percent = (base.1 + dy / screen * 100.0).clamp(0.0, 95.0);
+    (offset_x, top_percent)
 }
 
 impl App {
@@ -118,7 +153,9 @@ impl App {
         self.ticks += 1;
         if self.ticks.is_multiple_of(STYLE_POLL_TICKS) {
             self.reload_style_if_changed();
+            self.sync_input_region();
         }
+        self.maybe_auto_lock();
         if self.width == 0 || self.height == 0 {
             return;
         }
@@ -296,6 +333,15 @@ impl App {
     /// 按当前样式重新摆位置和大小：宽交给合成器（anchor LEFT|RIGHT + 宽 0），
     /// 高度按字号/行数算，纵向按 top_percent 换 margin。
     fn apply_geometry(&mut self) {
+        self.apply_geometry_inner(true);
+    }
+
+    /// 拖动过程中的重排：同样的事，但不打日志（一次拖动会走几十次）
+    fn apply_geometry_quiet(&mut self) {
+        self.apply_geometry_inner(false);
+    }
+
+    fn apply_geometry_inner(&mut self, log: bool) {
         let height = self.style.surface_height();
         let screen_height = self.screen.1.max(1) as f64;
         let top = (screen_height * self.style.top_percent / 100.0).round();
@@ -305,12 +351,79 @@ impl App {
         self.layer.commit();
         self.height = height;
         self.dirty = true;
+        // 解锁状态下区域要跟着带子高度一起变
+        if self.region_filled {
+            self.region.subtract(0, 0, 20_000, 20_000);
+            self.region
+                .add(0, 0, self.width.max(1) as i32, self.height.max(1) as i32);
+            self.layer.set_input_region(Some(&self.region));
+            self.layer.commit();
+        }
+        if log {
+            eprintln!(
+                "lyblive float: 布局 {}x{} @ y={top}（{}）",
+                self.width,
+                height,
+                self.style.summary()
+            );
+        }
+    }
+
+    /// 按 `style.locked` 把输入区域整块铺满/清空：铺满才能拖，清空才穿透。
+    fn sync_input_region(&mut self) {
+        // 选中所属 seat 的 pointer 只在解锁时才需要，但先建好可以少一次分支
+        let want_filled = !self.style.locked;
+        if want_filled == self.region_filled {
+            return;
+        }
+        // 先抹掉旧区域（一次够大就够，省得记住上次的尺寸），再按当前带子重新画
+        self.region.subtract(0, 0, 20_000, 20_000);
+        if want_filled {
+            self.region
+                .add(0, 0, self.width.max(1) as i32, self.height.max(1) as i32);
+        }
+        self.layer.set_input_region(Some(&self.region));
+        self.layer.commit();
+        self.region_filled = want_filled;
+        self.dirty = true;
         eprintln!(
-            "lyblive float: 布局 {}x{} @ y={top}（{}）",
-            self.width,
-            height,
-            self.style.summary()
+            "lyblive float: {}",
+            if want_filled {
+                "解锁：现在可以按住左键拖动弹幕（45 秒没拖动自动锁定）"
+            } else {
+                "已锁定：鼠标穿透"
+            }
         );
+    }
+
+    /// 拖动结束：写回样式文件。写盘只在松手时做，拖动过程中不碰文件。
+    fn finish_drag(&mut self) {
+        if self.drag.take().is_none() {
+            return;
+        }
+        if let Err(err) = self.style.save() {
+            eprintln!("lyblive float: 保存位置失败: {err}");
+        }
+        eprintln!(
+            "lyblive float: 拖动结束 @ y={:.0}% x={:+}px",
+            self.style.top_percent, self.style.offset_x
+        );
+        self.unlocked_at = Instant::now();
+    }
+
+    /// 解锁后长时间没人动就锁回穿透：忘了锁会让人以为「鼠标坏了」。
+    fn maybe_auto_lock(&mut self) {
+        if self.style.locked || self.drag.is_some() {
+            return;
+        }
+        if self.unlocked_at.elapsed() < AUTO_LOCK {
+            return;
+        }
+        self.style.locked = true;
+        self.sync_input_region();
+        if let Err(err) = self.style.save() {
+            eprintln!("lyblive float: 保存样式失败: {err}");
+        }
     }
 
     fn reload_style_if_changed(&mut self) {
@@ -385,8 +498,13 @@ fn draw_flight(
     let box_height = (px as f64 * 1.5).max(plain_h as f64);
     let left = match x {
         Some(x) => x,
-        // 歌词模式：整行在屏宽里居中
-        None => ((surface_width - plain_w as f64) / 2.0).max(0.0),
+        // 歌词模式：整行在屏宽里居中，再加拖动出来的水平偏移；
+        // 偏移夹在「还能看见整行」的范围内，拖过头不会把字拖出屏外
+        None => {
+            let centered = ((surface_width - plain_w as f64) / 2.0).max(0.0);
+            let max_shift = ((surface_width - plain_w as f64) / 2.0).max(0.0);
+            centered + (style.offset_x as f64).clamp(-max_shift, max_shift)
+        }
     };
     let top = top + (box_height - plain_h as f64) / 2.0;
     let global = style.opacity * alpha;
@@ -425,6 +543,22 @@ fn draw_flight(
     cr.move_to(left + label_w as f64, top);
     cr.set_source_rgba(body_r, body_g, body_b, global);
     pangocairo::functions::show_layout(cr, &body);
+}
+
+/// 解锁状态下画一行小提示：不然用户不知道「现在能拖」以及「拖完会不会一直挡住点击」。
+fn draw_hint(cr: &cairo::Context, width: u32, height: u32, style: &FloatStyle) {
+    let px = 12;
+    let text = "拖动中：按住左键挪位置 · 松手保存 · 45 秒没拖动自动锁定";
+    let layout = build_layout(cr, text, style.family(), px);
+    let (w, h) = layout.pixel_size();
+    let left = ((width as f64 - w as f64) / 2.0).max(0.0);
+    let top = (height as f64 - h as f64).max(0.0);
+    cr.move_to(left, top);
+    cr.set_source_rgba(0.0, 0.0, 0.0, 0.55);
+    pangocairo::functions::show_layout(cr, &layout);
+    cr.move_to(left, top - 1.0);
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.78);
+    pangocairo::functions::show_layout(cr, &layout);
 }
 
 fn render(cr: &cairo::Context, width: u32, height: u32, style: &FloatStyle, content: &Content) {
@@ -485,6 +619,9 @@ fn render(cr: &cairo::Context, width: u32, height: u32, style: &FloatStyle, cont
                 },
             );
         }
+    }
+    if !style.locked {
+        draw_hint(cr, width, height, style);
     }
 }
 
@@ -585,10 +722,17 @@ impl SeatHandler for App {
     fn new_capability(
         &mut self,
         _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-        _seat: wl_seat::WlSeat,
-        _capability: Capability,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
     ) {
+        if capability == Capability::Pointer && self.pointer.is_none() {
+            // 解锁后要靠它接收按下/移动/松开；锁定时输入区域是空的，收不到事件也无所谓
+            match self.seat_state.get_pointer(qh, &seat) {
+                Ok(pointer) => self.pointer = Some(pointer),
+                Err(err) => eprintln!("lyblive float: 取 pointer 失败: {err}"),
+            }
+        }
     }
 
     fn remove_capability(
@@ -601,6 +745,56 @@ impl SeatHandler for App {
     }
 
     fn remove_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _seat: wl_seat::WlSeat) {
+    }
+}
+
+impl PointerHandler for App {
+    fn pointer_frame(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _pointer: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
+        for event in events {
+            match event.kind {
+                PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
+                    if self.style.locked {
+                        continue;
+                    }
+                    self.drag = Some(Drag {
+                        start: event.position,
+                        offset_x: self.style.offset_x,
+                        top_percent: self.style.top_percent,
+                    });
+                    self.unlocked_at = Instant::now();
+                    eprintln!("lyblive float: 开始拖动");
+                }
+                // 只有「真的在拖」才续期：鼠标只是路过/悬停不算，否则永远锁不回去
+                PointerEventKind::Enter { .. } => {
+                    self.unlocked_at = Instant::now();
+                }
+                PointerEventKind::Motion { .. } => {
+                    let Some(drag) = self.drag.as_ref() else {
+                        continue;
+                    };
+                    let base = (drag.offset_x, drag.top_percent);
+                    let dx = event.position.0 - drag.start.0;
+                    let dy = event.position.1 - drag.start.1;
+                    let (offset_x, top_percent) = drag_to(base, dx, dy, self.screen.1);
+                    if (offset_x, top_percent) != (self.style.offset_x, self.style.top_percent) {
+                        self.style.offset_x = offset_x;
+                        self.style.top_percent = top_percent;
+                        self.apply_geometry_quiet();
+                    }
+                    self.unlocked_at = Instant::now();
+                }
+                PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
+                    self.finish_drag();
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -646,6 +840,7 @@ impl ProvidesRegistryState for App {
 delegate_compositor!(App);
 delegate_output!(App);
 delegate_seat!(App);
+delegate_pointer!(App);
 delegate_shm!(App);
 delegate_layer!(App);
 delegate_registry!(App);
@@ -678,12 +873,11 @@ pub fn run(port: u16) -> Result<()> {
     layer.set_exclusive_zone(-1);
     layer.set_keyboard_interactivity(KeyboardInteractivity::None);
 
-    // 空输入区域：鼠标事件直接穿透到下层（游戏/桌面）
+    // 空输入区域：鼠标事件直接穿透到下层（游戏/桌面）。
+    // 解锁拖动时同一个 region 会被铺满整条带子，所以句柄要留着、别 destroy。
     let region = compositor_state.wl_compositor().create_region(&qh, ());
-    region.add(0, 0, 0, 0);
     layer.set_input_region(Some(&region));
     layer.commit();
-    region.destroy();
 
     let pool = SlotPool::new(
         (FALLBACK_SCREEN.0 as u32 * style.surface_height() * 4) as usize,
@@ -790,6 +984,11 @@ pub fn run(port: u16) -> Result<()> {
         ticks: 0,
         dirty: true,
         last_visible: true,
+        region,
+        region_filled: false,
+        pointer: None,
+        drag: None,
+        unlocked_at: Instant::now(),
     };
     // 输出信息在第一轮 roundtrip 后就有了；此时补一次真实布局（换外屏/缩放也能对上）
     app.screen = app.screen_size();
@@ -820,4 +1019,39 @@ pub fn run(port: u16) -> Result<()> {
     event_loop
         .run(None, &mut app, |_| {})
         .map_err(|err| anyhow!("事件循环退出: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 拖动按屏高换算纵向百分比() {
+        // 900 高的屏，往下拖 90px = 10 个百分点
+        let (offset, top) = drag_to((0, 42.0), 0.0, 90.0, 900);
+        assert_eq!(offset, 0);
+        assert!((top - 52.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn 横向拖动直接是像素偏移并且有下限上限() {
+        assert_eq!(drag_to((0, 42.0), 120.0, 0.0, 900).0, 120);
+        // 拖太远夹在 OFFSET_LIMIT，不会写出一个巨大的数
+        assert_eq!(drag_to((0, 42.0), 1e9, 0.0, 900).0, OFFSET_LIMIT);
+        assert_eq!(drag_to((0, 42.0), -1e9, 0.0, 900).0, -OFFSET_LIMIT);
+    }
+
+    #[test]
+    fn 往上拖不会越出屏幕() {
+        let (_, top) = drag_to((0, 10.0), 0.0, -900.0, 900);
+        assert!(top >= 0.0);
+        let (_, top) = drag_to((0, 90.0), 0.0, 900.0, 900);
+        assert!(top <= 95.0);
+    }
+
+    #[test]
+    fn 屏高为_0_时不会除零() {
+        let (_, top) = drag_to((0, 42.0), 0.0, 10.0, 0);
+        assert!(top.is_finite());
+    }
 }
