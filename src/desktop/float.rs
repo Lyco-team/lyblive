@@ -4,7 +4,7 @@
 //! 排进滚动队列；关闭浏览器/主界面不影响本窗口。
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
@@ -310,6 +310,8 @@ pub fn run(port: u16) -> Result<()> {
         let tray = crate::desktop::tray::Tray {
             visible: visible.clone(),
             pass_through: pass_through.clone(),
+            test_ping: Arc::new(AtomicU64::new(0)),
+            style_enabled: false,
             port,
         };
         let service = ksni::TrayService::new(tray);

@@ -1,14 +1,178 @@
 //! 系统托盘（KDE StatusNotifierItem）：关闭悬浮/主界面后仍可从这里恢复。
-use std::sync::atomic::{AtomicBool, Ordering};
+//!
+//! 观感设置也挂在这里：改字号/字体/颜色不该要求用户去翻 JSON 或重开浮层，
+//! 所以每个档位都是一个单选组，点一下 → 写 `float-style.json` → 绘制线程热重载。
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use ksni::menu::StandardItem;
+use ksni::menu::{RadioGroup, RadioItem, StandardItem, SubMenu};
+
+use crate::desktop::float_style::{
+    color_name, name_of, FloatStyle, COLOR_PRESETS, FONT_PRESETS, MODE_LYRICS, MODE_SCROLL,
+    POSITION_PRESETS, SIZE_PRESETS, STROKE_PRESETS,
+};
 
 pub struct Tray {
     pub visible: Arc<AtomicBool>,
     /// 鼠标穿透：开启后点击直接落到下层窗口，悬浮层只负责显示
     pub pass_through: Arc<AtomicBool>,
+    /// 「测试弹幕」按钮的计数器：绘制线程看到它变化就画一条样例
+    pub test_ping: Arc<AtomicU64>,
+    /// 观感设置目前只有 Wayland layer-shell 路径会读；X11 回退时把菜单藏掉，
+    /// 免得点了没反应还以为坏了
+    pub style_enabled: bool,
     pub port: u16,
+}
+
+impl Tray {
+    /// 托盘只负责读改写文件；绘制线程自己盯着 mtime，两边不用共享锁。
+    fn patch(&self, change: impl FnOnce(&mut FloatStyle)) {
+        let mut style = FloatStyle::load();
+        change(&mut style);
+        style.normalize();
+        if let Err(err) = style.save() {
+            eprintln!("lyblive float: 保存样式失败: {err}");
+        }
+    }
+
+    fn style_menu(&self, style: &FloatStyle) -> Vec<ksni::MenuItem<Self>> {
+        vec![
+            radio(
+                if style.is_lyrics() { 0 } else { 1 },
+                vec!["歌词（居中停留）".into(), "跑马灯（从右往左）".into()],
+                |this, index| {
+                    this.patch(|style| {
+                        style.mode = if index == 0 { MODE_LYRICS } else { MODE_SCROLL }.into()
+                    });
+                },
+            ),
+            radio(
+                nearest_index(
+                    SIZE_PRESETS.iter().map(|(px, _)| *px as f64),
+                    style.font_size as f64,
+                ),
+                SIZE_PRESETS
+                    .iter()
+                    .map(|(px, name)| format!("{px}px · {name}"))
+                    .collect(),
+                move |this, index| {
+                    let px = SIZE_PRESETS[index.min(SIZE_PRESETS.len() - 1)].0;
+                    this.patch(|style| style.font_size = px);
+                },
+            ),
+            radio(
+                preset_index(FONT_PRESETS.iter().map(|(id, _, _)| *id), &style.font),
+                FONT_PRESETS
+                    .iter()
+                    .map(|(_, name, _)| (*name).to_string())
+                    .collect(),
+                move |this, index| {
+                    let id = FONT_PRESETS[index.min(FONT_PRESETS.len() - 1)].0;
+                    this.patch(|style| style.font = id.to_string());
+                },
+            ),
+            radio(
+                color_index(&style.color),
+                COLOR_PRESETS
+                    .iter()
+                    .map(|(_, name)| format!("弹幕 · {name}"))
+                    .collect(),
+                move |this, index| {
+                    let hex = COLOR_PRESETS[index.min(COLOR_PRESETS.len() - 1)].0;
+                    this.patch(|style| style.color = hex.to_string());
+                },
+            ),
+            radio(
+                color_index(&style.user_color),
+                COLOR_PRESETS
+                    .iter()
+                    .map(|(_, name)| format!("用户名 · {name}"))
+                    .collect(),
+                move |this, index| {
+                    let hex = COLOR_PRESETS[index.min(COLOR_PRESETS.len() - 1)].0;
+                    this.patch(|style| style.user_color = hex.to_string());
+                },
+            ),
+            radio(
+                nearest_index(
+                    STROKE_PRESETS.iter().map(|(level, _)| *level as f64),
+                    style.stroke as f64,
+                ),
+                STROKE_PRESETS
+                    .iter()
+                    .map(|(_, name)| format!("描边 · {name}"))
+                    .collect(),
+                move |this, index| {
+                    let level = STROKE_PRESETS[index.min(STROKE_PRESETS.len() - 1)].0;
+                    this.patch(|style| style.stroke = level);
+                },
+            ),
+            radio(
+                nearest_index(
+                    POSITION_PRESETS.iter().map(|(percent, _)| *percent),
+                    style.top_percent,
+                ),
+                POSITION_PRESETS
+                    .iter()
+                    .map(|(_, name)| format!("位置 · {name}"))
+                    .collect(),
+                move |this, index| {
+                    let percent = POSITION_PRESETS[index.min(POSITION_PRESETS.len() - 1)].0;
+                    this.patch(|style| style.top_percent = percent);
+                },
+            ),
+            radio(
+                style.lines.clamp(1, 4) - 1,
+                (1..=4).map(|n| format!("同时显示 {n} 条")).collect(),
+                move |this, index| {
+                    this.patch(|style| style.lines = index.min(3) + 1);
+                },
+            ),
+        ]
+    }
+}
+
+/// 单选组：`labels` 是可读文案，`apply` 在选中第 index 项时执行。
+fn radio(
+    selected: usize,
+    labels: Vec<String>,
+    apply: impl Fn(&mut Tray, usize) + 'static,
+) -> ksni::MenuItem<Tray> {
+    RadioGroup {
+        selected,
+        select: Box::new(apply),
+        options: labels
+            .into_iter()
+            .map(|label| RadioItem {
+                label,
+                ..Default::default()
+            })
+            .collect(),
+    }
+    .into()
+}
+
+fn preset_index<'a>(ids: impl Iterator<Item = &'a str>, current: &str) -> usize {
+    let mut ids = ids;
+    ids.position(|id| id == current).unwrap_or(0)
+}
+
+fn nearest_index(values: impl Iterator<Item = f64>, current: f64) -> usize {
+    let mut best = (0usize, f64::MAX);
+    for (index, value) in values.enumerate() {
+        let distance = (value - current).abs();
+        if distance < best.1 {
+            best = (index, distance);
+        }
+    }
+    best.0
+}
+
+fn color_index(hex: &str) -> usize {
+    COLOR_PRESETS
+        .iter()
+        .position(|(value, _)| value.eq_ignore_ascii_case(hex))
+        .unwrap_or(0)
 }
 
 impl ksni::Tray for Tray {
@@ -30,13 +194,47 @@ impl ksni::Tray for Tray {
     }
 
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
+        let style = FloatStyle::load();
         vec![
+            StandardItem {
+                label: format!("当前：{} · {}", style.summary(), color_name(&style.color)),
+                enabled: false,
+                ..Default::default()
+            }
+            .into(),
             StandardItem {
                 label: "显示 / 隐藏悬浮弹幕".into(),
                 activate: Box::new(|this: &mut Self| {
                     let next = !this.visible.load(Ordering::SeqCst);
                     this.visible.store(next, Ordering::SeqCst);
                 }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "画一条测试弹幕".into(),
+                visible: self.style_enabled,
+                activate: Box::new(|this: &mut Self| {
+                    this.test_ping.fetch_add(1, Ordering::SeqCst);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            SubMenu {
+                label: "样式".into(),
+                visible: self.style_enabled,
+                submenu: if self.style_enabled {
+                    self.style_menu(&style)
+                } else {
+                    Vec::new()
+                },
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: format!("字体：{}", name_of(&style.font)),
+                enabled: false,
+                visible: false,
                 ..Default::default()
             }
             .into(),

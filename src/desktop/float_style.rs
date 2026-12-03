@@ -140,7 +140,9 @@ impl FloatStyle {
     }
 
     pub fn mtime() -> Option<SystemTime> {
-        fs::metadata(Self::path()).and_then(|meta| meta.modified()).ok()
+        fs::metadata(Self::path())
+            .and_then(|meta| meta.modified())
+            .ok()
     }
 
     /// 把外部（手改 JSON / 旧版本字段）来的值夹进合法区间。
@@ -204,7 +206,11 @@ impl FloatStyle {
 
     /// 界面上显示当前值的短标签，例如「歌词 · 36px · 圆体」。
     pub fn summary(&self) -> String {
-        let mode = if self.is_lyrics() { "歌词" } else { "跑马灯" };
+        let mode = if self.is_lyrics() {
+            "歌词"
+        } else {
+            "跑马灯"
+        };
         format!(
             "{mode} · {}px · {} · 描边{}",
             self.font_size,
@@ -253,7 +259,9 @@ pub fn parse_hex(text: &str) -> Option<(f64, f64, f64)> {
         return None;
     }
     let channel = |range: std::ops::Range<usize>| {
-        u8::from_str_radix(&hex[range], 16).ok().map(|v| v as f64 / 255.0)
+        u8::from_str_radix(&hex[range], 16)
+            .ok()
+            .map(|v| v as f64 / 255.0)
     };
     Some((channel(0..2)?, channel(2..4)?, channel(4..6)?))
 }
@@ -326,7 +334,9 @@ mod tests {
     fn 预设的_id_唯一且有中文名() {
         for (i, (id, name, _)) in FONT_PRESETS.iter().enumerate() {
             assert!(!id.is_empty() && !name.is_empty());
-            assert!(FONT_PRESETS[i + 1..].iter().all(|(other, _, _)| other != id));
+            assert!(FONT_PRESETS[i + 1..]
+                .iter()
+                .all(|(other, _, _)| other != id));
             assert_eq!(name_of(id), *name);
         }
         assert_eq!(color_name("#39cbff"), "天蓝");
