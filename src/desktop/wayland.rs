@@ -63,6 +63,9 @@ const FPS_MS: u64 = 16;
 const STYLE_POLL_TICKS: u64 = 30;
 /// 队列上限：房间爆火时别让内存无限长
 const MAX_FLIGHTS: usize = 64;
+/// 歌词条目淡入/淡出时长（毫秒）：淡出是必须的，不然「播完」是一刀切掉的跳变
+const FADE_IN_MS: i64 = 160;
+const FADE_OUT_MS: i64 = 600;
 /// 解锁（可拖动）之后多久没动静就自动锁回穿透，避免忘了锁导致点不到下面的窗口
 const AUTO_LOCK: Duration = Duration::from_secs(45);
 /// 屏幕尺寸未知时的兜底（1440x900 = 本机 eDP-1 的逻辑尺寸）
@@ -136,6 +139,44 @@ struct Drag {
     top_percent: f64,
 }
 
+/// 一条歌词在生命末端的透明度曲线（纯函数，便于单测）。
+///
+/// `hold_ms` 是这条弹幕的总寿命：开头 `FADE_IN_MS` 淡入，最后 `FADE_OUT_MS` 淡出，
+/// 中间保持 1.0。寿命很短时（hold 被调到 800ms）两段各自按寿命的 1/3、1/4 缩放，
+/// 免得淡入还没完就开始淡出。
+fn fade_windows(hold_ms: i64) -> (i64, i64) {
+    let hold = hold_ms.max(1);
+    let fade_in = FADE_IN_MS.min(hold / 4).max(1);
+    let fade_out = FADE_OUT_MS.min(hold / 3).max(1);
+    (fade_in, fade_out)
+}
+
+fn fade_alpha(elapsed_ms: i64, hold_ms: i64) -> f64 {
+    let hold = hold_ms.max(1);
+    let (fade_in, fade_out) = fade_windows(hold);
+    if elapsed_ms <= 0 {
+        return 0.0;
+    }
+    if elapsed_ms < fade_in {
+        return elapsed_ms as f64 / fade_in as f64;
+    }
+    let remaining = hold - elapsed_ms;
+    if remaining <= 0 {
+        return 0.0;
+    }
+    if remaining < fade_out {
+        return remaining as f64 / fade_out as f64;
+    }
+    1.0
+}
+
+/// 这一帧是否正处在淡入/淡出窗口里——歌词模式平时静止不重绘，但在窗口里必须逐帧画。
+fn fading(elapsed_ms: i64, hold_ms: i64) -> bool {
+    let hold = hold_ms.max(1);
+    let (fade_in, fade_out) = fade_windows(hold);
+    elapsed_ms < fade_in || elapsed_ms > hold - fade_out
+}
+
 /// 拖动增量 → 新样式值（纯函数，便于单测）。
 ///
 /// `dx` 改横向偏移（夹在 ±[`OFFSET_LIMIT`] 内），`dy` 按屏高换算成百分比：
@@ -169,8 +210,7 @@ impl App {
         // 先把输入搬进队列再判断要不要重画：歌词模式画面静止，但新弹幕仍然必须叫醒它。
         self.pump_input();
 
-        let animated = !self.style.is_lyrics();
-        if !animated && !self.dirty {
+        if !self.animating() && !self.dirty {
             return;
         }
 
@@ -309,6 +349,20 @@ impl App {
     }
 
     /// 输出逻辑尺寸：优先 zxdg_output 的 logical_size，其次拿当前模式除以缩放。
+    /// 画面是否还需要连续重绘：跑马灯一直在动；歌词平时静止，
+    /// 只有某条正处在淡入/淡出窗口时才要（否则淡出就变成一刀切）。
+    fn animating(&self) -> bool {
+        if !self.style.is_lyrics() {
+            return true;
+        }
+        let hold = self.style.hold_ms;
+        let content = self.content.lock().unwrap();
+        content
+            .flights
+            .iter()
+            .any(|flight| fading(flight.born.elapsed().as_millis() as i64, hold))
+    }
+
     fn screen_size(&self) -> (i32, i32) {
         for output in self.output_state.outputs() {
             let Some(info) = self.output_state.info(&output) else {
@@ -579,7 +633,14 @@ fn render(cr: &cairo::Context, width: u32, height: u32, style: &FloatStyle, cont
             } else {
                 ((style.font_size as f64) * 0.78).round() as i32
             };
-            let alpha = if index == 0 { 1.0 } else { 0.65 };
+            // 首行足不透明，往下压的旧条目本来就淡；再乘上「寿命曲线」：
+            // 刚进来的淡入、临走的淡出，播完自己消失而不是被整行切掉
+            let elapsed = flight.born.elapsed().as_millis() as i64;
+            let fade = fade_alpha(elapsed, style.hold_ms);
+            if fade <= 0.01 {
+                continue;
+            }
+            let alpha = if index == 0 { 1.0 } else { 0.65 } * fade;
             draw_flight(
                 cr,
                 flight,
@@ -1047,6 +1108,36 @@ mod tests {
         assert!(top >= 0.0);
         let (_, top) = drag_to((0, 90.0), 0.0, 900.0, 900);
         assert!(top <= 95.0);
+    }
+
+    #[test]
+    fn 歌词中间段保持全不透明() {
+        assert_eq!(fade_alpha(1000, 6000), 1.0);
+        assert_eq!(fade_alpha(5000, 6000), 1.0);
+    }
+
+    #[test]
+    fn 开头淡入结尾淡出并且最终归零() {
+        assert_eq!(fade_alpha(0, 6000), 0.0);
+        assert!((fade_alpha(80, 6000) - 0.5).abs() < 1e-6);
+        // 最后 600ms 线性降到 0
+        assert!((fade_alpha(5700, 6000) - 0.5).abs() < 1e-6);
+        assert_eq!(fade_alpha(6000, 6000), 0.0);
+        assert_eq!(fade_alpha(9000, 6000), 0.0);
+    }
+
+    #[test]
+    fn 寿命很短时淡入淡出按寿命缩放() {
+        // 800ms 的寿命：淡入 160ms、淡出 min(600, 266)=266ms，中间仍然有全亮时段
+        assert_eq!(fade_alpha(400, 800), 1.0);
+        assert!(fade_alpha(700, 800) < 1.0);
+    }
+
+    #[test]
+    fn 只有淡入淡出窗口才需要逐帧重绘() {
+        assert!(fading(50, 6000));
+        assert!(fading(5900, 6000));
+        assert!(!fading(3000, 6000));
     }
 
     #[test]
