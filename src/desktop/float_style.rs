@@ -172,7 +172,9 @@ impl FloatStyle {
         self.opacity = clamp_f64(self.opacity, 0.2, 1.0, 0.95);
         self.lanes = self.lanes.clamp(1, 8);
         self.speed = clamp_f64(self.speed, 0.5, 20.0, 3.2);
+        // 取到 0.5%：拖动算出来的是一长串小数，写进文件太丑，0.5% 在 900 高的屏上是 4.5px，够细
         self.top_percent = clamp_f64(self.top_percent, 0.0, 95.0, 42.0);
+        self.top_percent = (self.top_percent * 2.0).round() / 2.0;
         self.lines = self.lines.clamp(1, 4);
         self.hold_ms = self.hold_ms.clamp(800, 30_000);
         // 8K 屏也够用了：再大就说明是坏数据
