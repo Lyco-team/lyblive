@@ -2,6 +2,7 @@
 use anyhow::Result;
 
 pub mod float;
+pub mod float_style;
 pub mod tray;
 pub mod wayland;
 

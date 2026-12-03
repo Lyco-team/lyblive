@@ -160,7 +160,11 @@ impl App {
                 surface.flush();
             }
         }
-        buffer.attach_to(self.layer.wl_surface()).ok();
+        // 必须显式声明 damage：KWin 6.x 只按 wl_surface.damage 重绘 layer-shell 表面，
+        // 仅 attach 新 buffer 不会触发合成器重绘，结果就是弹幕层永远停留在首帧（全透明）→ 看不见。
+        let wl_surface = self.layer.wl_surface();
+        wl_surface.damage(0, 0, self.width as i32, self.height as i32);
+        buffer.attach_to(wl_surface).ok();
         self.layer.commit();
     }
 }
