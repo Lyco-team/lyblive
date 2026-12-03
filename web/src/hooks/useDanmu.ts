@@ -56,6 +56,8 @@ function parseItem(value: unknown): DanmuItem | null {
 export function useDanmu() {
   const [running, setRunning] = useState(false);
   const [roomId, setRoomId] = useState<number>(0);
+  const [ownRoom, setOwnRoom] = useState<number>(0);
+  const [foreignRoom, setForeignRoom] = useState<boolean>(false);
   const [startedAt, setStartedAt] = useState<number | undefined>(undefined);
   const [stats, setStats] = useState<DanmuStats>({
     danmu: 0,
@@ -94,6 +96,8 @@ export function useDanmu() {
       }
       setRunning(data.running);
       setRoomId(data.roomId);
+      setOwnRoom(typeof data.ownRoom === "number" ? data.ownRoom : 0);
+      setForeignRoom(Boolean(data.foreignRoom));
       setStartedAt(data.startedAt);
       setStats(data.stats);
       setError(null);
@@ -243,6 +247,8 @@ export function useDanmu() {
   return {
     running,
     roomId,
+    ownRoom,
+    foreignRoom,
     startedAt,
     stats,
     items,

@@ -12,6 +12,12 @@ jobs:
   desktop:
     name: desktop
     runs-on: ${{ matrix.os }}
+    # 同一操作系统的桌面构建串行排队：macOS runner 的并发额度只够一路，
+    # 同时推 main 和 tag 时后到的那一个会干等 15 分钟被取消，publish 随之跳过。
+    # cancel-in-progress: false 让它排队等待，而不是互相踩掉。
+    concurrency:
+      group: desktop-${{ matrix.os }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:

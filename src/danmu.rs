@@ -239,7 +239,10 @@ impl Default for Stats {
 
 struct Runtime {
     running: bool,
+    /// 正在监控的房间
     room_id: i64,
+    /// 账号自己的直播间；用来在界面上区分「在看别人」
+    own_room: i64,
     started_at: i64,
     stop: bool,
     generation: u64,
@@ -261,6 +264,7 @@ impl DanmuHub {
             inner: Arc::new(RwLock::new(Runtime {
                 running: false,
                 room_id: 0,
+                own_room: 0,
                 started_at: 0,
                 stop: false,
                 generation: 0,
@@ -298,6 +302,8 @@ impl DanmuHub {
             "ok": true,
             "running": r.running,
             "roomId": r.room_id,
+            "ownRoom": r.own_room,
+            "foreignRoom": r.own_room > 0 && r.room_id > 0 && r.room_id != r.own_room,
             "startedAt": if r.started_at > 0 { Value::from(r.started_at) } else { Value::Null },
             "stats": {
                 "danmu": r.stats.danmu, "gift": r.stats.gift,
@@ -336,6 +342,7 @@ impl DanmuHub {
         r.stop = false;
         r.running = true;
         r.room_id = room_id;
+        r.own_room = self.state.room_id(None).unwrap_or(0);
         r.started_at = now_secs();
         r.stats = Stats::default();
         let worker = thread::Builder::new()

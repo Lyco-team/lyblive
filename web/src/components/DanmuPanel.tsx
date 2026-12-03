@@ -58,6 +58,8 @@ export function DanmuPanel() {
   const {
     running,
     roomId,
+    ownRoom,
+    foreignRoom,
     startedAt,
     stats,
     items,
@@ -157,6 +159,27 @@ export function DanmuPanel() {
             feed={{ running, roomId, items, seq, error }}
             config={floatConfig}
           />
+        </div>
+      ) : null}
+
+      {foreignRoom ? (
+        <div
+          className="flex flex-wrap items-center gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-600 dark:text-amber-400"
+          data-testid="danmu-foreign-room"
+        >
+          <AlertTriangle className="size-4 shrink-0" />
+          <span>
+            正在监控<strong>其他</strong>房间 {roomId}
+            {ownRoom > 0 ? `，你的直播间是 ${ownRoom}` : ""}
+          </span>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => void start(ownRoom > 0 ? ownRoom : undefined)}
+            disabled={busy}
+          >
+            切回我的房间
+          </Button>
         </div>
       ) : null}
 

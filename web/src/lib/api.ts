@@ -157,6 +157,10 @@ export interface DanmuStatusResponse {
   ok: true;
   running: boolean;
   roomId: number;
+  /** 账号自己的直播间号（未登录/未知时为 0） */
+  ownRoom?: number;
+  /** 正在监控的房间不是自己的 */
+  foreignRoom?: boolean;
   startedAt?: number;
   stats: DanmuStats;
   recent: DanmuItem[];

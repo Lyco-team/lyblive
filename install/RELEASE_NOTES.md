@@ -49,6 +49,12 @@ hdc rport tcp:8769 tcp:8769       # 鸿蒙
 5. OBS 集成：退出 OBS 后 `lyblive --obs-install`，重开即出现 lyblive 面板
 6. 开播遇 `60043`：面板用 `risk_extra.v_voucher` 生成官方人脸验证二维码，手机 B 站 App 扫码完成
 
+## 本版变更（0.4.1）
+
+- **不再允许随便连到别人的直播间**：`danmu-start` 传入的 `roomId` 既不是自己房间、又没显式打开 `LYBLIVE_ALLOW_FOREIGN_ROOM` 时直接拒绝（CLI / HTTP / MCP 三条入口同一个校验），面板/浮层不会被莫名带到别人的直播间
+- 弹幕面板在发现「正在监控其他房间」时显示黄色横幅，带「切回我的房间」按钮（`/api/danmu/status` 新增 `ownRoom` 与 `foreignRoom` 字段）
+- CI：桌面矩阵按操作系统加 job 级并发组，同一系统的多个 workflow 排队而不是互相抢 runner（macOS 并发只够一路时，原先会有一个 job 排队 15 分钟后被取消，导致发布 job 跳过）
+
 ## 本版变更（0.4.0）
 
 - 修复礼物消息只显示「礼物 ×1」：B 站把礼物改成了 `SEND_GIFT_V2`（只给 base64 protobuf 的 `data.pb`），现在解出礼物名、数量、送礼人与图标，面板显示成「司空秋雨 · 粉丝团灯牌 ×10」并带上礼物图标

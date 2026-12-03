@@ -6,6 +6,36 @@ use lilyco::prelude::*;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+/// 只允许监控自己的直播间。
+///
+/// 早先调试礼物协议时用 `/api/danmu/start {"roomId": …}` 临时连过别人的房间，
+/// 结果面板和浮层一起被带走，看起来像「连错了」。现在默认拒绝：
+/// 目标房间既不是账号自己的房间、又没显式打开 `LYBLIVE_ALLOW_FOREIGN_ROOM`，
+/// 就直接报错，CLI / HTTP / MCP 三条入口都走这里，绕不过去。
+fn guard_room(state: &AppState, requested: Option<i64>) -> anyhow::Result<Option<i64>> {
+    let Some(target) = requested.filter(|id| *id > 0) else {
+        return Ok(requested);
+    };
+    if std::env::var_os("LYBLIVE_ALLOW_FOREIGN_ROOM").is_some() {
+        return Ok(Some(target));
+    }
+    let own = state.room_id(None).unwrap_or(0);
+    match foreign_room_refusal(own, target) {
+        Some(message) => anyhow::bail!(message),
+        None => Ok(Some(target)),
+    }
+}
+
+/// 断言用的纯函数：0 表示「还不知道自己的房间号」，这时不拦（后面 start 自己会报错）。
+fn foreign_room_refusal(own: i64, target: i64) -> Option<String> {
+    if own <= 0 || target <= 0 || own == target {
+        return None;
+    }
+    Some(format!(
+        "只允许监控自己的直播间 {own}（请求的是 {target}）；确实要临时看别的房间，请设置 LYBLIVE_ALLOW_FOREIGN_ROOM=1 后重试"
+    ))
+}
+
 #[derive(Clone)]
 pub struct CommandContext {
     pub state: AppState,
@@ -156,7 +186,8 @@ pub fn dispatch(ctx: &CommandContext, name: &str, args: &Value) -> anyhow::Resul
             }
         }
         "danmu-start" => {
-            let room = ctx.danmu.start(number(args, "room-id"))?;
+            let requested = number(args, "room-id");
+            let room = ctx.danmu.start(guard_room(&ctx.state, requested)?)?;
             Ok(json!({"ok": true, "roomId": room}))
         }
         "danmu-stop" => {
@@ -404,6 +435,19 @@ fn register_all(reg: &mut Registry, ctx: &Option<CommandContext>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 只允许监控自己的直播间() {
+        assert!(foreign_room_refusal(1805595700, 1805595700).is_none());
+        // 还不知道自己的房间号时不拦，交给 start 自己报错
+        assert!(foreign_room_refusal(0, 22603245).is_none());
+        assert!(foreign_room_refusal(1805595700, 0).is_none());
+        let msg = foreign_room_refusal(1805595700, 22603245).unwrap();
+        assert!(msg.contains("22603245"), "{msg}");
+        assert!(msg.contains("1805595700"), "{msg}");
+        assert!(msg.contains("LYBLIVE_ALLOW_FOREIGN_ROOM"), "{msg}");
+    }
+
     use crate::bili::{BiliApi, RawResponse, Transport};
     use crate::danmu::DanmuHub;
     use crate::settings::{DiskConfig, SharedConfig};
