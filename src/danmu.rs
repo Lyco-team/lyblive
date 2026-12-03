@@ -72,6 +72,30 @@ fn read_varint(buf: &[u8], i: &mut usize) -> Option<u64> {
     }
 }
 
+/// 按 `(父级路径, 字段名)` 的顺序取第一个非空字符串；父级为 `""` 表示顶层。
+fn gift_first_str(d: &Value, paths: &[(&str, &str)]) -> String {
+    for (parent, key) in paths {
+        let target = if parent.is_empty() { d } else { obj(d, parent) };
+        let value = str_val(target, key);
+        if !value.is_empty() {
+            return value;
+        }
+    }
+    String::new()
+}
+
+/// 同上，取数字。
+fn gift_first_num(d: &Value, paths: &[(&str, &str)]) -> i64 {
+    for (parent, key) in paths {
+        let target = if parent.is_empty() { d } else { obj(d, parent) };
+        let value = i64_val(target, key);
+        if value > 0 {
+            return value;
+        }
+    }
+    0
+}
+
 fn walk_pb(buf: &[u8], mut f: impl FnMut(u64, u64, &[u8])) {
     let mut i = 0usize;
     while i < buf.len() {
@@ -132,6 +156,62 @@ fn decode_interact_pb(b64: &str) -> Option<PbInteract> {
         });
     }
     Some(out)
+}
+
+/// `SEND_GIFT_V2` 的 pb 字段（按线上真实帧核对过，2026-12）：
+/// 1 送礼人 uid、2 送礼人昵称、3 头像、10 礼物对象
+/// （10.1 礼物 id、10.2 礼物名、10.8 金/银瓜子、10.13 数量、10.18 动作文案、
+/// 10.35.1/2/5 图标 png/webp/gif）。
+fn decode_gift_pb(b64: &str) -> Option<PbGift> {
+    if b64.is_empty() {
+        return None;
+    }
+    let buf = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    let mut out = PbGift::default();
+    walk_pb(&buf, |field, _v, bytes| match field {
+        2 => out.uname = String::from_utf8_lossy(bytes).into_owned(),
+        3 => out.face = String::from_utf8_lossy(bytes).into_owned(),
+        10 => walk_pb(bytes, |f2, v2, b2| match f2 {
+            2 => out.gift_name = String::from_utf8_lossy(b2).into_owned(),
+            8 => out.coin = String::from_utf8_lossy(b2).into_owned(),
+            13 => out.gift_num = v2 as i64,
+            35 => walk_pb(b2, |f3, _v3, b3| {
+                // png 优先，其次 webp、gif
+                let url = String::from_utf8_lossy(b3).into_owned();
+                if !url.is_empty() {
+                    let better = match f3 {
+                        1 => out.gift_icon.is_empty() || out.icon_rank > 1,
+                        2 => out.gift_icon.is_empty() && out.icon_rank != 1,
+                        5 => out.gift_icon.is_empty() && out.icon_rank == 0,
+                        _ => false,
+                    };
+                    if better {
+                        out.gift_icon = url;
+                        out.icon_rank = match f3 {
+                            1 => 1,
+                            2 => 2,
+                            5 => 3,
+                            _ => 9,
+                        };
+                    }
+                }
+            }),
+            _ => {}
+        }),
+        _ => {}
+    });
+    Some(out)
+}
+
+#[derive(Default, Clone, Debug)]
+struct PbGift {
+    uname: String,
+    face: String,
+    gift_name: String,
+    gift_num: i64,
+    gift_icon: String,
+    coin: String,
+    icon_rank: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -562,38 +642,94 @@ impl DanmuHub {
         }
 
         if cmd.starts_with("SEND_GIFT") {
+            // 抓原始帧：B 站隔三差五改礼物的字段名/层级，出问题时要靠它定位。
+            // 打开方式：systemctl --user set-environment LYBLIVE_RAW_GIFT=1
+            if std::env::var_os("LYBLIVE_RAW_GIFT").is_some() {
+                eprintln!(
+                    "lyblive gift raw: {}",
+                    v.to_string().chars().take(4000).collect::<String>()
+                );
+            }
             let d = obj(v, "data");
-            let mut gift_name = str_val(d, "giftName");
-            if gift_name.is_empty() {
-                gift_name = str_val(d, "gift_name");
-            }
-            let mut num = i64_val(d, "num");
+            // SEND_GIFT_V2 只给 `data.pb`（base64 protobuf），名字/数量/送礼人全在里面。
+            let pb = decode_gift_pb(&str_val(d, "pb"));
+            // 不同版本把礼物名塞在顶层 / giftInfo / gift_info / gift 里，逐层回退。
+            let mut gift_name = gift_first_str(
+                d,
+                &[
+                    ("", "giftName"),
+                    ("", "gift_name"),
+                    ("giftInfo", "giftName"),
+                    ("giftInfo", "gift_name"),
+                    ("giftInfo", "name"),
+                    ("gift_info", "gift_name"),
+                    ("gift_info", "giftName"),
+                    ("gift_info", "name"),
+                    ("gift", "name"),
+                    ("gift", "giftName"),
+                ],
+            );
+            let mut num = gift_first_num(
+                d,
+                &[
+                    ("", "num"),
+                    ("", "gift_num"),
+                    ("", "batch_combo_num"),
+                    ("", "combo_num"),
+                    ("giftInfo", "num"),
+                    ("gift_info", "num"),
+                ],
+            );
             if num <= 0 {
-                num = i64_val(d, "batch_combo_num");
-            }
-            if num <= 0 {
-                num = i64_val(d, "combo_num");
+                num = pb.as_ref().map(|p| p.gift_num).unwrap_or(0);
             }
             if num <= 0 {
                 num = 1;
             }
-            // 不同版本把图标放在 giftInfo / gift_info / 顶层，逐层回退最稳。
-            let info = obj(d, "giftInfo");
-            let legacy = obj(d, "gift_info");
-            let mut gift_icon = str_val(info, "img_basic");
-            for candidate in [
-                str_val(info, "webp"),
-                str_val(info, "gif"),
-                str_val(legacy, "img_basic"),
-                str_val(legacy, "webp"),
-                str_val(legacy, "gif"),
-                str_val(d, "img_basic"),
-                str_val(d, "giftIcon"),
-            ] {
-                if !gift_icon.is_empty() {
-                    break;
-                }
-                gift_icon = candidate;
+            if gift_name.is_empty() {
+                gift_name = pb.as_ref().map(|p| p.gift_name.clone()).unwrap_or_default();
+            }
+            // 图标同样多路回退；名单见 README 的「礼物图标」说明。
+            let mut gift_icon = gift_first_str(
+                d,
+                &[
+                    ("giftInfo", "img_basic"),
+                    ("giftInfo", "webp"),
+                    ("giftInfo", "gif"),
+                    ("gift_info", "img_basic"),
+                    ("gift_info", "webp"),
+                    ("gift_info", "gif"),
+                    ("", "img_basic"),
+                    ("", "giftIcon"),
+                ],
+            );
+            if gift_icon.is_empty() {
+                gift_icon = pb.as_ref().map(|p| p.gift_icon.clone()).unwrap_or_default();
+            }
+            let mut user = gift_first_str(
+                d,
+                &[
+                    ("", "uname"),
+                    ("uinfo", "uname"),
+                    ("user_info", "uname"),
+                    ("user", "uname"),
+                    ("gift", "uname"),
+                ],
+            );
+            if user.is_empty() {
+                user = pb.as_ref().map(|p| p.uname.clone()).unwrap_or_default();
+            }
+            let mut face = gift_first_str(
+                d,
+                &[
+                    ("", "face"),
+                    ("uinfo", "face"),
+                    ("user_info", "face"),
+                    ("user", "face"),
+                ],
+            );
+            if face.is_empty() {
+                face = pb.as_ref().map(|p| p.face.clone()).unwrap_or_default();
             }
             let text = if gift_name.is_empty() {
                 format!("礼物 ×{num}")
@@ -604,9 +740,9 @@ impl DanmuHub {
             };
             return Some(Parsed {
                 kind: "gift".into(),
-                user: str_val(d, "uname"),
+                user,
                 text,
-                face: str_val(d, "face"),
+                face,
                 gift_name,
                 gift_num: num,
                 gift_icon,
@@ -859,6 +995,60 @@ mod tests {
             "data": {"giftName": "辣条", "num": 0, "batch_combo_num": 5, "uname": "u"}
         });
         assert_eq!(hub.parse_command(&combo).unwrap().gift_num, 5);
+    }
+
+    #[test]
+    fn decodes_send_gift_v2_protobuf() {
+        // 线上真实帧（房间 22603245，2026-12-03）截下来的 data.pb 原样调试：
+        // 礼物「粉丝团灯牌」×10，送礼人「他的痛苦俯仰皆是」，图标优先取 png。
+        let pb = "CPmnidAHEhjku5bnmoTnl5voi6bkv6/ku7DnmobmmK8aS2h0dHBzOi8vaTAuaGRzbGIuY29tL2Jmcy9mYWNlL2Q1OWFlYTIwZjE2NjM2OWJjMzBhODFmNTVmZWRmZTY5NjY5YTlkY2Uud2VicEImCJ7Ty8ACKBsyCeWYieW/g+ezljjMqhhAwIGDBkjAgYMGUMCBgwZSugUIvPMBEg/nsonkuJ3lm6Lnga/niYwYASABKGQwZDhkQgRnb2xkShM0ODQ1OTYzNjY5MzUzNDEyMDk2UIuZxtgGWAFiP2JhdGNoOmdpZnQ6Y29tYm9faWQ6MjA0Njk3MjkyMToxMjY1NjgwNTYxOjMxMTY0OjE3OTYzMTIyMDMuNTYyN2gKcGR4BYUBAACAP4gBAZIBBuaKleWWgsABnrnpOuoBFAoM5rC46ZuP5aGU6I+yELGBw9sEigL0AQixgcPbBBLrAQoM5rC46ZuP5aGU6I+yEkpodHRwczovL2kxLmhkc2xiLmNvbS9iZnMvZmFjZS82N2IxMDI3MmM1NDUxNzY2YjYwOTdkMWJlOGFmMGEyZDkzZTVhMTIyLmpwZzJaCgzmsLjpm4/loZToj7ISSmh0dHBzOi8vaTEuaGRzbGIuY29tL2Jmcy9mYWNlLzY3YjEwMjcyYzU0NTE3NjZiNjA5N2QxYmU4YWYwYTJkOTNlNWExMjIuanBnOjMIARIvYmlsaWJpbGkg55+l5ZCN5ri45oiPVVDkuLvjgIHnm7Tmkq3pq5jog73kuLvmkq2SAgcIjODXAhABmgLlAQpKaHR0cHM6Ly9zMS5oZHNsYi5jb20vYmZzL2xpdmUvZTA1MWRmZDQ1NTc2NzhmOGVkY2FjNDk5M2VkMDBhMDkzNWNiZDljYy5wbmcSS2h0dHBzOi8vaTAuaGRzbGIuY29tL2Jmcy9saXZlLzMyYjc5OTEyMGUxNjE0ZmE2Mjc1YjZkMTVkYTdhNTJiMjFkZDAxOWQud2VicCpKaHR0cHM6Ly9pMC5oZHNsYi5jb20vYmZzL2xpdmUvODE2ZjhiN2FhMjEzMjg4OGZjZTkyOGNkZmIxN2I5Y2YyMWNjMDgyMy5naWaqAhQIARIHCPW38AIQAhIHCIzg1wIQAVgBagIICHrmAQj5p4nQBxLdAQoY5LuW55qE55eb6Ium5L+v5Luw55qG5pivEktodHRwczovL2kwLmhkc2xiLmNvbS9iZnMvZmFjZS9kNTlhZWEyMGYxNjYzNjliYzMwYTgxZjU1ZmVkZmU2OTY2OWE5ZGNlLndlYnAyZwoY5LuW55qE55eb6Ium5L+v5Luw55qG5pivEktodHRwczovL2kwLmhkc2xiLmNvbS9iZnMvZmFjZS9kNTlhZWEyMGYxNjYzNjliYzMwYTgxZjU1ZmVkZmU2OTY2OWE5ZGNlLndlYnA6CyD///////////8B";
+        let frame =
+            json!({"cmd": "SEND_GIFT_V2", "danmu": {"area": 1}, "data": {"dmscore": 42, "pb": pb}});
+        let hub = DanmuHub::new(state());
+        let got = hub.parse_command(&frame).unwrap();
+        assert_eq!(got.kind, "gift");
+        assert_eq!(got.gift_name, "粉丝团灯牌");
+        assert_eq!(got.gift_num, 10);
+        assert_eq!(got.user, "他的痛苦俯仰皆是");
+        assert_eq!(got.text, "粉丝团灯牌 ×10");
+        assert!(
+            got.face.starts_with("https://i0.hdslb.com/bfs/face/"),
+            "face={}",
+            got.face
+        );
+        assert!(got.gift_icon.ends_with(".png"), "icon={}", got.gift_icon);
+        assert!(
+            got.gift_icon.starts_with("https://"),
+            "icon={}",
+            got.gift_icon
+        );
+    }
+
+    #[test]
+    fn gift_falls_back_across_gift_info_and_user_info() {
+        let hub = DanmuHub::new(state());
+        // 新版把名字塞进 giftInfo、用户塞进 uinfo 的情况
+        let nested = json!({
+            "cmd": "SEND_GIFT",
+            "data": {
+                "giftInfo": {"gift_name": "小心心", "num": 2, "webp": "https://i0.hdslb.com/bfs/gift/x.gif"},
+                "uinfo": {"uname": "小蓝", "face": "https://i0.hdslb.com/bfs/face/b.jpg"}
+            }
+        });
+        let got = hub.parse_command(&nested).unwrap();
+        assert_eq!(got.gift_name, "小心心");
+        assert_eq!(got.gift_num, 2);
+        assert_eq!(got.user, "小蓝");
+        assert_eq!(got.face, "https://i0.hdslb.com/bfs/face/b.jpg");
+        assert_eq!(got.gift_icon, "https://i0.hdslb.com/bfs/gift/x.gif");
+        assert_eq!(got.text, "小心心 ×2");
+
+        // 字段全缺时用兜底文案，但绝不 panic、数量至少是 1
+        let bare = json!({"cmd": "SEND_GIFT", "data": {}});
+        let got = hub.parse_command(&bare).unwrap();
+        assert_eq!(got.gift_name, "");
+        assert_eq!(got.gift_num, 1);
+        assert_eq!(got.text, "礼物 ×1");
     }
 
     #[test]
