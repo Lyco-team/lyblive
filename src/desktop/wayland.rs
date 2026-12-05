@@ -68,6 +68,8 @@ const FADE_IN_MS: i64 = 160;
 const FADE_OUT_MS: i64 = 600;
 /// 解锁（可拖动）之后多久没动静就自动锁回穿透，避免忘了锁导致点不到下面的窗口
 const AUTO_LOCK: Duration = Duration::from_secs(45);
+/// 成员小窗解锁后的空闲锁回时间：给得更宽，方便慢慢挪到想要的位置。
+const MEMBER_AUTO_LOCK: Duration = Duration::from_secs(180);
 /// 屏幕尺寸未知时的兜底（1440x900 = 本机 eDP-1 的逻辑尺寸）
 const FALLBACK_SCREEN: (i32, i32) = (1440, 900);
 
@@ -98,6 +100,48 @@ struct Content {
     last_ts: i64,
 }
 
+/// 已解码的头像缩略图（RGBA8，straight alpha，最长边 ≤ 64）。
+#[derive(Clone, Debug)]
+struct Avatar {
+    w: u32,
+    h: u32,
+    rgba: Vec<u8>,
+}
+
+/// 房间里的一位成员：名字 + 可选真实头像缩略图。
+#[derive(Clone, Debug)]
+struct MemberView {
+    user: String,
+    avatar: Option<Avatar>,
+}
+
+/// 在线人数 + 成员快照；轮询线程写、绘制线程读。rev 每变一次加一，供绘制线程判脏。
+#[derive(Default)]
+struct MemberBoard {
+    online: u64,
+    members: Vec<MemberView>,
+    rev: u64,
+}
+
+/// 下载并解码一位成员的头像，缩到最长边 64 的 RGBA 缩略图；失败返回 None（回退首字色块）。
+fn fetch_avatar(client: &reqwest::blocking::Client, url: &str) -> Option<Avatar> {
+    let resp = client.get(url).send().ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().ok()?;
+    let img = image::load_from_memory(&bytes).ok()?;
+    let thumb = img.thumbnail(64, 64);
+    let rgba = thumb.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    eprintln!("lyblive float: 头像已加载 {w}x{h}");
+    Some(Avatar {
+        w,
+        h,
+        rgba: rgba.into_raw(),
+    })
+}
+
 struct App {
     registry_state: RegistryState,
     shm_state: Shm,
@@ -106,6 +150,10 @@ struct App {
     pool: SlotPool,
     layer: LayerSurface,
     content: Arc<Mutex<Content>>,
+    /// 在线人数/成员快照（轮询线程写，绘制线程读）
+    board: Arc<Mutex<MemberBoard>>,
+    /// 上次已重绘的 board.rev
+    board_rev: u64,
     rx: mpsc::Receiver<(i64, String, String)>,
     visible: Arc<AtomicBool>,
     /// 托盘「测试弹幕」：计数器一变就塞一条样例弹幕
@@ -130,6 +178,16 @@ struct App {
     drag: Option<Drag>,
     /// 解锁时刻 / 上次拖动时刻：配合 [`AUTO_LOCK`] 自动锁回
     unlocked_at: Instant,
+
+    // ---- 独立的「在线人数 / 成员」小窗（可拖拽、可锁定、任意位置） ----
+    member_layer: LayerSurface,
+    member_pool: SlotPool,
+    member_width: u32,
+    member_height: u32,
+    member_region: wl_region::WlRegion,
+    member_region_filled: bool,
+    member_drag: Option<MemberDrag>,
+    member_unlocked_at: Instant,
 }
 
 /// 一次拖动：记下按下的位置和当时的样式值，移动时按增量算新值。
@@ -137,6 +195,13 @@ struct Drag {
     start: (f64, f64),
     offset_x: i32,
     top_percent: f64,
+}
+
+/// 在线成员面板的一次拖动：记下按下点与面板起始像素位置。
+struct MemberDrag {
+    start: (f64, f64),
+    x0: i32,
+    y0: i32,
 }
 
 /// 一条歌词在生命末端的透明度曲线（纯函数，便于单测）。
@@ -195,8 +260,10 @@ impl App {
         if self.ticks.is_multiple_of(STYLE_POLL_TICKS) {
             self.reload_style_if_changed();
             self.sync_input_region();
+            self.sync_member_region();
         }
         self.maybe_auto_lock();
+        self.maybe_auto_lock_member();
         if self.width == 0 || self.height == 0 {
             return;
         }
@@ -209,6 +276,15 @@ impl App {
 
         // 先把输入搬进队列再判断要不要重画：歌词模式画面静止，但新弹幕仍然必须叫醒它。
         self.pump_input();
+
+        // 在线人数/成员快照变了也要重画（成员头像带是静态内容）
+        {
+            let board = self.board.lock().unwrap();
+            if board.rev != self.board_rev {
+                self.board_rev = board.rev;
+                self.dirty = true;
+            }
+        }
 
         if !self.animating() && !self.dirty {
             return;
@@ -233,6 +309,7 @@ impl App {
         self.dirty = false;
 
         let style = self.style.clone();
+        let board_arc = self.board.clone();
         {
             let content_arc = self.content.clone();
             let mut content = content_arc.lock().unwrap();
@@ -284,7 +361,8 @@ impl App {
                 // 逻辑坐标直接沿用：画布已经是 scale 倍，缩一次就能用同样的字号数字
                 cr.scale(scale as f64, scale as f64);
                 if visible {
-                    render(&cr, self.width, self.height, &style, &content);
+                    let board = board_arc.lock().unwrap();
+                    render(&cr, self.width, self.height, &style, &content, &board);
                 }
                 surface.flush();
             }
@@ -297,6 +375,50 @@ impl App {
         wl_surface.damage(0, 0, self.width as i32, self.height as i32);
         buffer.attach_to(wl_surface).ok();
         self.layer.commit();
+
+        // ---- 在线成员小窗（独立 layer）：始终画一帧；隐藏时画成全透明把旧画面擦掉 ----
+        if visible {
+            let mw = self.member_width;
+            let mh = self.member_height;
+            if mw > 0 && mh > 0 {
+                let mbw = mw as i32 * scale;
+                let mbh = mh as i32 * scale;
+                let mstride = mbw * 4;
+                if let Ok((mbuffer, mcanvas)) =
+                    self.member_pool
+                        .create_buffer(mbw, mbh, mstride, wl_shm::Format::Argb8888)
+                {
+                    let msurface = unsafe {
+                        cairo::ImageSurface::create_for_data_unsafe(
+                            mcanvas.as_mut_ptr(),
+                            cairo::Format::ARgb32,
+                            mbw,
+                            mbh,
+                            mstride,
+                        )
+                    };
+                    if let Ok(msurface) = msurface {
+                        if let Ok(mcr) = cairo::Context::new(&msurface) {
+                            mcr.set_operator(cairo::Operator::Source);
+                            mcr.set_source_rgba(0.0, 0.0, 0.0, 0.0);
+                            let _ = mcr.paint();
+                            mcr.set_operator(cairo::Operator::Over);
+                            mcr.scale(scale as f64, scale as f64);
+                            if style.show_members {
+                                let board = board_arc.lock().unwrap();
+                                draw_members(&mcr, &style, &board, mw);
+                            }
+                            msurface.flush();
+                        }
+                        let msurf = self.member_layer.wl_surface();
+                        msurf.set_buffer_scale(scale);
+                        msurf.damage(0, 0, mw as i32, mh as i32);
+                        mbuffer.attach_to(msurf).ok();
+                        self.member_layer.commit();
+                    }
+                }
+            }
+        }
     }
 
     /// 把轮询线程送来的弹幕和托盘的「测试弹幕」搬进队列；有新内容就标脏。
@@ -465,6 +587,21 @@ impl App {
         self.unlocked_at = Instant::now();
     }
 
+    /// 成员窗拖动结束：写回样式文件。
+    fn finish_member_drag(&mut self) {
+        if self.member_drag.take().is_none() {
+            return;
+        }
+        if let Err(err) = self.style.save() {
+            eprintln!("lyblive float: 保存成员窗位置失败: {err}");
+        }
+        eprintln!(
+            "lyblive float: 成员窗拖动结束 @ ({}, {})",
+            self.style.members_x, self.style.members_y
+        );
+        self.member_unlocked_at = Instant::now();
+    }
+
     /// 解锁后长时间没人动就锁回穿透：忘了锁会让人以为「鼠标坏了」。
     fn maybe_auto_lock(&mut self) {
         if self.style.locked || self.drag.is_some() {
@@ -480,6 +617,84 @@ impl App {
         }
     }
 
+    /// 成员窗解锁后长时间没动也自动锁回穿透（独立于主弹幕带的锁定）。
+    fn maybe_auto_lock_member(&mut self) {
+        if self.style.members_locked || self.member_drag.is_some() {
+            return;
+        }
+        if self.member_unlocked_at.elapsed() < MEMBER_AUTO_LOCK {
+            return;
+        }
+        self.style.members_locked = true;
+        self.sync_member_region();
+        if let Err(err) = self.style.save() {
+            eprintln!("lyblive float: 保存成员窗样式失败: {err}");
+        }
+    }
+
+    /// 成员面板宽高（逻辑像素）：宽度固定够放下「在线 N · M 人」+ 一排头像。
+    fn member_panel_size(&self) -> (u32, u32) {
+        let h = self.style.line_height().max(24) as u32;
+        let w = 640u32.min(self.screen.0.max(320) as u32);
+        (w, h)
+    }
+
+    fn apply_member_geometry(&mut self) {
+        self.apply_member_geometry_inner(true);
+    }
+    fn apply_member_geometry_quiet(&mut self) {
+        self.apply_member_geometry_inner(false);
+    }
+    /// 摆好在线成员小窗：固定宽高、anchor TOP|LEFT，靠 margin 定位到「任意地方」。
+    fn apply_member_geometry_inner(&mut self, log: bool) {
+        let (w, h) = self.member_panel_size();
+        self.member_width = w;
+        self.member_height = h;
+        let max_x = (self.screen.0 - w as i32).max(0);
+        let max_y = (self.screen.1 - h as i32).max(0);
+        self.style.members_x = self.style.members_x.clamp(0, max_x);
+        self.style.members_y = self.style.members_y.clamp(0, max_y);
+        self.member_layer.set_size(w, h);
+        // set_margin(top, right, bottom, left)；anchor TOP|LEFT 时 top=y、left=x
+        self.member_layer
+            .set_margin(self.style.members_y, 0, 0, self.style.members_x);
+        self.member_layer.commit();
+        self.dirty = true;
+        if self.member_region_filled {
+            self.member_region.subtract(0, 0, 20_000, 20_000);
+            self.member_region.add(0, 0, w as i32, h as i32);
+            self.member_layer.set_input_region(Some(&self.member_region));
+            self.member_layer.commit();
+        }
+        if log {
+            eprintln!(
+                "lyblive float: 成员窗 {}x{} @ ({}, {})",
+                w, h, self.style.members_x, self.style.members_y
+            );
+        }
+    }
+
+    /// 成员面板输入区域：解锁且显示时铺满（可拖），否则清空穿透。
+    fn sync_member_region(&mut self) {
+        let want = !self.style.members_locked && self.style.show_members;
+        if want == self.member_region_filled {
+            return;
+        }
+        self.member_region.subtract(0, 0, 20_000, 20_000);
+        if want {
+            self.member_region.add(
+                0,
+                0,
+                self.member_width.max(1) as i32,
+                self.member_height.max(1) as i32,
+            );
+        }
+        self.member_layer.set_input_region(Some(&self.member_region));
+        self.member_layer.commit();
+        self.member_region_filled = want;
+        self.dirty = true;
+    }
+
     fn reload_style_if_changed(&mut self) {
         let mtime = FloatStyle::mtime();
         if mtime == self.style_mtime {
@@ -489,8 +704,20 @@ impl App {
         let style = FloatStyle::load();
         if style != self.style {
             let mode_changed = style.is_lyrics() != self.style.is_lyrics();
+            let was_member_locked = self.style.members_locked;
+            let was_locked = self.style.locked;
             self.style = style;
+            // 从「锁定」切到「可拖动」时重置空闲计时，否则托盘/文件解锁后
+            // 会因 member_unlocked_at 仍是启动那一刻而下一帧立刻又被自动锁回去。
+            if was_member_locked && !self.style.members_locked {
+                self.member_unlocked_at = Instant::now();
+            }
+            if was_locked && !self.style.locked {
+                self.unlocked_at = Instant::now();
+            }
             self.apply_geometry();
+            self.apply_member_geometry_quiet();
+            self.sync_member_region();
             if mode_changed {
                 // 换模式时旧条目没有意义了：歌词模式的条目没有飞行 x，跑马灯模式的条目
                 // 又该居中——留着只会让画面闪一下旧文字
@@ -615,7 +842,155 @@ fn draw_hint(cr: &cairo::Context, width: u32, height: u32, style: &FloatStyle) {
     pangocairo::functions::show_layout(cr, &layout);
 }
 
-fn render(cr: &cairo::Context, width: u32, height: u32, style: &FloatStyle, content: &Content) {
+/// 由用户名哈希出一个稳定的头像底色（不联网、不下载图片）。
+fn member_color(user: &str) -> (f64, f64, f64) {
+    let mut h: u64 = 1469598103934665603;
+    for b in user.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(1099511628211);
+    }
+    let r = 0.34 + ((h & 0xff) as f64 / 255.0) * 0.5;
+    let g = 0.34 + (((h >> 8) & 0xff) as f64 / 255.0) * 0.5;
+    let b = 0.34 + (((h >> 16) & 0xff) as f64 / 255.0) * 0.5;
+    (r, g, b)
+}
+
+/// 在浮层顶部画一行「在线 N」+ 成员首字色块头像（打开 show_members 时才画）。
+fn draw_members(cr: &cairo::Context, style: &FloatStyle, board: &MemberBoard, width: u32) {
+    let row_h = style.line_height() as f64;
+    let cy = row_h / 2.0;
+    let px = ((style.font_size as f64) * 0.6).round().max(13.0) as i32;
+    let family = style.family();
+    let (br, bg, bb) = style.color_rgb();
+    let global = style.opacity.clamp(0.0, 1.0);
+    let mut x = 12.0;
+
+    let label = format!("在线 {} · {} 人", board.online, board.members.len());
+    let layout = build_layout(cr, &label, family, px);
+    let (lw, lh) = layout.pixel_size();
+    cr.move_to(x, cy - lh as f64 / 2.0);
+    cr.set_source_rgba(0.0, 0.0, 0.0, 0.5 * global);
+    cr.move_to(x, cy - lh as f64 / 2.0 + 1.0);
+    pangocairo::functions::show_layout(cr, &layout);
+    cr.move_to(x, cy - lh as f64 / 2.0);
+    cr.set_source_rgba(br, bg, bb, 0.95 * global);
+    pangocairo::functions::show_layout(cr, &layout);
+    x += lw as f64 + 14.0;
+
+    let r = (row_h * 0.34).max(8.0);
+    let gap = (r * 0.55).max(3.0);
+    let avail = (width as f64 - x - 12.0).max(0.0);
+    let max_av = ((avail / (2.0 * r + gap)).floor()).max(0.0) as usize;
+    let total = board.members.len();
+    let show = total.min(max_av);
+    for m in board.members.iter().take(show) {
+        let cx = x + r;
+        let mut drawn = false;
+        if let Some(av) = &m.avatar {
+            if av.w > 0 && av.h > 0 {
+                let sz = ((r * 4.0).round() as i32).max(4);
+                let mut buf = vec![0u8; (sz * sz * 4) as usize];
+                for dy in 0..sz {
+                    let sy = (dy as u64 * av.h as u64 / sz as u64) as u32;
+                    for dx in 0..sz {
+                        let sx = (dx as u64 * av.w as u64 / sz as u64) as u32;
+                        let si = ((sy * av.w + sx) * 4) as usize;
+                        let a = av.rgba[si + 3] as u32;
+                        let di = ((dy * sz + dx) * 4) as usize;
+                        buf[di] = ((av.rgba[si + 2] as u32 * a) / 255) as u8;
+                        buf[di + 1] = ((av.rgba[si + 1] as u32 * a) / 255) as u8;
+                        buf[di + 2] = ((av.rgba[si] as u32 * a) / 255) as u8;
+                        buf[di + 3] = a as u8;
+                    }
+                }
+                if let Ok(surf) = unsafe {
+                    cairo::ImageSurface::create_for_data_unsafe(
+                        buf.as_mut_ptr(),
+                        cairo::Format::ARgb32,
+                        sz,
+                        sz,
+                        sz * 4,
+                    )
+                } {
+                    cr.save();
+                    cr.new_path();
+                    cr.arc(cx, cy, r, 0.0, std::f64::consts::TAU);
+                    cr.clip();
+                    cr.save();
+                    cr.translate(x, cy - r);
+                    let k = (2.0 * r) / sz as f64;
+                    cr.scale(k, k);
+                    let _ = cr.set_source_surface(&surf, 0.0, 0.0);
+                    let pat = cr.source();
+                    pat.set_filter(cairo::Filter::Bilinear);
+                    cr.paint();
+                    cr.restore();
+                    cr.restore();
+                    cr.new_path();
+                    cr.arc(cx, cy, r, 0.0, std::f64::consts::TAU);
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.4 * global);
+                    cr.set_line_width(1.5);
+                    let _ = cr.stroke();
+                    drawn = true;
+                }
+            }
+        }
+        if !drawn {
+            draw_member_fallback(cr, m, x, cy, r, family, global);
+        }
+        x += 2.0 * r + gap;
+    }
+    if total > show {
+        let more = format!("+{}", total - show);
+        let ml = build_layout(cr, &more, family, px);
+        let (_mw, mh) = ml.pixel_size();
+        cr.move_to(x, cy - mh as f64 / 2.0);
+        cr.set_source_rgba(br, bg, bb, 0.85 * global);
+        pangocairo::functions::show_layout(cr, &ml);
+    }
+}
+
+/// 没有可显示的头像时的回退：彩色圆点 + 用户名首字。
+fn draw_member_fallback(
+    cr: &cairo::Context,
+    m: &MemberView,
+    x: f64,
+    cy: f64,
+    r: f64,
+    family: Option<&str>,
+    global: f64,
+) {
+    let (mr, mg, mb) = member_color(&m.user);
+    cr.new_path();
+    cr.arc(x + r, cy, r, 0.0, std::f64::consts::TAU);
+    cr.set_source_rgba(mr, mg, mb, 0.92 * global);
+    let _ = cr.fill_preserve();
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.4 * global);
+    cr.set_line_width(1.5);
+    let _ = cr.stroke();
+    let letter: String = m
+        .user
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_default();
+    if !letter.is_empty() {
+        let il = build_layout(cr, &letter, family, (r * 1.05) as i32);
+        let (iw, ih) = il.pixel_size();
+        cr.move_to(x + r - iw as f64 / 2.0, cy - ih as f64 / 2.0);
+        cr.set_source_rgba(0.05, 0.05, 0.08, 0.95 * global);
+        pangocairo::functions::show_layout(cr, &il);
+    }
+}
+
+fn render(
+    cr: &cairo::Context,
+    width: u32,
+    height: u32,
+    style: &FloatStyle,
+    content: &Content,
+    board: &MemberBoard,
+) {
     let surface_width = width as f64;
     let line_height = style.line_height() as f64;
     if style.is_lyrics() {
@@ -681,6 +1056,7 @@ fn render(cr: &cairo::Context, width: u32, height: u32, style: &FloatStyle, cont
             );
         }
     }
+    let _ = board;
     if !style.locked {
         draw_hint(cr, width, height, style);
     }
@@ -818,6 +1194,42 @@ impl PointerHandler for App {
         events: &[PointerEvent],
     ) {
         for event in events {
+            let on_member = &event.surface == self.member_layer.wl_surface();
+            if on_member {
+                match event.kind {
+                    PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
+                        if self.style.members_locked {
+                            continue;
+                        }
+                        self.member_drag = Some(MemberDrag {
+                            start: event.position,
+                            x0: self.style.members_x,
+                            y0: self.style.members_y,
+                        });
+                        self.member_unlocked_at = Instant::now();
+                        eprintln!("lyblive float: 开始拖动成员窗");
+                    }
+                    PointerEventKind::Enter { .. } => {
+                        self.member_unlocked_at = Instant::now();
+                    }
+                    PointerEventKind::Motion { .. } => {
+                        let Some(drag) = self.member_drag.as_ref() else {
+                            continue;
+                        };
+                        let dx = event.position.0 - drag.start.0;
+                        let dy = event.position.1 - drag.start.1;
+                        self.style.members_x = (drag.x0 as f64 + dx).round() as i32;
+                        self.style.members_y = (drag.y0 as f64 + dy).round() as i32;
+                        self.apply_member_geometry_quiet();
+                        self.member_unlocked_at = Instant::now();
+                    }
+                    PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
+                        self.finish_member_drag();
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             match event.kind {
                 PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
                     if self.style.locked {
@@ -831,7 +1243,6 @@ impl PointerHandler for App {
                     self.unlocked_at = Instant::now();
                     eprintln!("lyblive float: 开始拖动");
                 }
-                // 只有「真的在拖」才续期：鼠标只是路过/悬停不算，否则永远锁不回去
                 PointerEventKind::Enter { .. } => {
                     self.unlocked_at = Instant::now();
                 }
@@ -874,17 +1285,22 @@ impl LayerShellHandler for App {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _layer: &LayerSurface,
+        layer: &LayerSurface,
         configure: LayerSurfaceConfigure,
         _serial: u32,
     ) {
         let (width, height) = configure.new_size;
         if width > 0 && height > 0 {
-            eprintln!("lyblive float: configure {width}x{height}");
-            if width != self.width || height != self.height {
-                self.width = width;
-                self.height = height;
+            // 成员小窗有自己的尺寸（我们算好的），别让它的 configure 覆盖主弹幕带的宽高
+            if layer.wl_surface() == self.member_layer.wl_surface() {
                 self.dirty = true;
+            } else {
+                eprintln!("lyblive float: configure {width}x{height}");
+                if width != self.width || height != self.height {
+                    self.width = width;
+                    self.height = height;
+                    self.dirty = true;
+                }
             }
         }
     }
@@ -940,11 +1356,35 @@ pub fn run(port: u16) -> Result<()> {
     layer.set_input_region(Some(&region));
     layer.commit();
 
+    // 在线成员小窗：独立 layer surface（anchor TOP|LEFT + margin 定位），可拖拽到任意地方
+    let member_w = 640u32;
+    let member_h = style.line_height().max(24) as u32;
+    let member_surface = compositor_state.create_surface(&qh);
+    let member_layer = layer_shell.create_layer_surface(
+        &qh,
+        member_surface,
+        Layer::Overlay,
+        Some("lyblive-members"),
+        None,
+    );
+    member_layer.set_anchor(Anchor::TOP | Anchor::LEFT);
+    member_layer.set_size(member_w, member_h);
+    member_layer.set_exclusive_zone(-1);
+    member_layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+    let member_region = compositor_state.wl_compositor().create_region(&qh, ());
+    member_layer.set_input_region(Some(&member_region));
+    member_layer.commit();
+
     let pool = SlotPool::new(
         (FALLBACK_SCREEN.0 as u32 * style.surface_height() * 4) as usize,
         &shm_state,
     )
     .map_err(|err| anyhow!("创建 shm pool 失败: {err}"))?;
+    let member_pool = SlotPool::new(
+        (member_w as usize * member_h as usize * 4).max(64 * 1024),
+        &shm_state,
+    )
+    .map_err(|err| anyhow!("创建成员窗 shm pool 失败: {err}"))?;
 
     let visible = Arc::new(AtomicBool::new(true));
     let pass_through = Arc::new(AtomicBool::new(true));
@@ -961,8 +1401,10 @@ pub fn run(port: u16) -> Result<()> {
     }
 
     let (tx, rx) = mpsc::channel::<(i64, String, String)>();
+    let board = Arc::new(Mutex::new(MemberBoard::default()));
     {
         let url = format!("http://127.0.0.1:{port}/api/danmu/status");
+        let board = board.clone();
         thread::spawn(move || {
             let client = match reqwest::blocking::Client::builder()
                 .timeout(Duration::from_secs(3))
@@ -974,6 +1416,8 @@ pub fn run(port: u16) -> Result<()> {
             // 第一次拿到的 `recent` 是历史回放：浮层刚启动时不该把几百秒前的弹幕
             // 当成新消息刷一遍，所以头一轮只用来对齐游标。
             let mut seeded = false;
+            let mut avatar_cache: std::collections::HashMap<String, Avatar> =
+                std::collections::HashMap::new();
             loop {
                 thread::sleep(Duration::from_millis(1000));
                 let Ok(resp) = client.get(&url).send() else {
@@ -982,6 +1426,51 @@ pub fn run(port: u16) -> Result<()> {
                 let Ok(body) = resp.json::<serde_json::Value>() else {
                     continue;
                 };
+                // 在线人数 / 成员快照：与弹幕无关，独立更新（房间在播才有 online）
+                let online = body.get("online").and_then(|v| v.as_u64()).unwrap_or(0);
+                let members: Vec<MemberView> = body
+                    .get("members")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|m| {
+                                let u = m.get("user").and_then(|x| x.as_str())?;
+                                if u.is_empty() {
+                                    return None;
+                                }
+                                let face = m.get("face").and_then(|f| f.as_str()).unwrap_or("");
+                                let avatar = if face.is_empty() {
+                                    None
+                                } else if let Some(a) = avatar_cache.get(face) {
+                                    Some(a.clone())
+                                } else {
+                                    let decoded = fetch_avatar(&client, face);
+                                    if let Some(a) = &decoded {
+                                        if avatar_cache.len() < 256 {
+                                            avatar_cache.insert(face.to_string(), a.clone());
+                                        }
+                                    }
+                                    decoded
+                                };
+                                Some(MemberView {
+                                    user: u.to_string(),
+                                    avatar,
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                {
+                    let mut b = board.lock().unwrap();
+                    let changed = b.online != online
+                        || b.members.len() != members.len()
+                        || b.members.iter().zip(members.iter()).any(|(a, c)| a.user != c.user);
+                    if changed {
+                        b.online = online;
+                        b.members = members;
+                        b.rev = b.rev.wrapping_add(1);
+                    }
+                }
                 let Some(recent) = body.get("recent").and_then(|value| value.as_array()) else {
                     continue;
                 };
@@ -1032,6 +1521,8 @@ pub fn run(port: u16) -> Result<()> {
             flights: Vec::new(),
             last_ts: 0,
         })),
+        board,
+        board_rev: 0,
         rx,
         visible,
         test_ping,
@@ -1050,6 +1541,14 @@ pub fn run(port: u16) -> Result<()> {
         pointer: None,
         drag: None,
         unlocked_at: Instant::now(),
+        member_layer,
+        member_pool,
+        member_width: member_w,
+        member_height: member_h,
+        member_region,
+        member_region_filled: false,
+        member_drag: None,
+        member_unlocked_at: Instant::now(),
     };
     // 输出信息在第一轮 roundtrip 后就有了；此时补一次真实布局（换外屏/缩放也能对上）
     app.screen = app.screen_size();
@@ -1061,6 +1560,8 @@ pub fn run(port: u16) -> Result<()> {
         .next()
         .unwrap_or(1);
     app.apply_geometry();
+    app.apply_member_geometry();
+    app.sync_member_region();
 
     let mut event_loop: EventLoop<App> =
         EventLoop::try_new().map_err(|err| anyhow!("创建事件循环失败: {err}"))?;

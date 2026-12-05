@@ -25,7 +25,13 @@ import { ErrorAlert } from "@/components/ErrorAlert";
 import { useDanmu } from "@/hooks/useDanmu";
 import { OverlayStage } from "@/modules/danmu-overlay/OverlayStage";
 import { loadOverlayConfig } from "@/modules/danmu-overlay/config";
-import { errorMessage, type DanmuItem } from "@/lib/api";
+import {
+  api,
+  errorMessage,
+  type DanmuItem,
+  type DanmuMember,
+  type DanmuMembersResponse,
+} from "@/lib/api";
 import { formatClock, formatCount, formatElapsed } from "@/lib/format";
 
 /** 消息类型配色与中文标签 */
@@ -242,6 +248,8 @@ export function DanmuPanel() {
         <StatCard icon={Activity} label="已接收" value={items.length} />
       </div>
 
+      <MembersCard />
+
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
@@ -328,6 +336,89 @@ export function DanmuPanel() {
           </div>
         </CardContent>
       </Card>
+    </div>
+  );
+}
+
+/** 在线人数 + 房间成员头像墙：每 5 秒从 /api/danmu/members 拉一次。 */
+function MembersCard() {
+  const [data, setData] = useState<DanmuMembersResponse | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    const tick = async () => {
+      try {
+        const d = await api.danmuMembers();
+        if (alive) {
+          setData(d);
+          setError(null);
+        }
+      } catch (err) {
+        if (alive) {
+          setError(errorMessage(err));
+        }
+      }
+    };
+    void tick();
+    const timer = globalThis.setInterval(() => void tick(), 5000);
+    return () => {
+      alive = false;
+      globalThis.clearInterval(timer);
+    };
+  }, []);
+
+  const members = data?.members ?? [];
+  const online = data?.online ?? 0;
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2">
+          <Users className="size-4" />
+          在线成员
+        </CardTitle>
+        <CardDescription>
+          在线 {formatCount(online)} · 房间内出现 {members.length} 人（弹幕 / 礼物 / 进场都会记录）
+          {error !== null ? ` · ${error}` : ""}
+        </CardDescription>
+      </CardHeader>
+      <CardContent>
+        {members.length === 0 ? (
+          <p className="text-sm text-muted-foreground">暂无成员，先开启监控。</p>
+        ) : (
+          <div className="flex flex-wrap gap-3">
+            {members.map((m) => (
+              <MemberChip key={m.user} member={m} />
+            ))}
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+function MemberChip({ member }: { member: DanmuMember }) {
+  const [broken, setBroken] = useState(false);
+  const initial = member.user.trim().charAt(0).toUpperCase() || "?";
+  return (
+    <div className="flex w-16 flex-col items-center gap-1" title={member.user}>
+      {member.face !== undefined && member.face !== "" && !broken ? (
+        <img
+          src={member.face}
+          alt={member.user}
+          referrerPolicy="no-referrer"
+          className="size-10 rounded-full object-cover ring-1 ring-border"
+          onError={() => setBroken(true)}
+        />
+      ) : (
+        <span className="flex size-10 items-center justify-center rounded-full bg-muted text-sm font-semibold text-muted-foreground ring-1 ring-border">
+          {initial}
+        </span>
+      )}
+      <span className="w-full truncate text-center text-[11px] text-muted-foreground">
+        {member.user}
+      </span>
     </div>
   );
 }

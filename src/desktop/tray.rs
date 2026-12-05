@@ -221,6 +221,44 @@ impl ksni::Tray for Tray {
                 ..Default::default()
             }
             .into(),
+            StandardItem {
+                label: if style.show_members {
+                    "在线成员：已显示（点击隐藏）".into()
+                } else {
+                    "在线成员：已隐藏（点击显示头像）".into()
+                },
+                visible: self.style_enabled,
+                activate: Box::new(|this: &mut Self| {
+                    this.patch(|style| style.show_members = !style.show_members);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: if style.members_locked {
+                    "成员窗：已锁定（点击解锁拖动）".into()
+                } else {
+                    "成员窗：可拖动（点击锁定）".into()
+                },
+                visible: self.style_enabled,
+                activate: Box::new(|this: &mut Self| {
+                    this.patch(|style| style.members_locked = !style.members_locked);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "成员窗位置复位（左上角）".into(),
+                visible: self.style_enabled,
+                activate: Box::new(|this: &mut Self| {
+                    this.patch(|style| {
+                        style.members_x = 24;
+                        style.members_y = 96;
+                    });
+                }),
+                ..Default::default()
+            }
+            .into(),
             SubMenu {
                 label: "样式".into(),
                 visible: self.style_enabled,

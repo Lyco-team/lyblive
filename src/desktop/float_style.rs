@@ -97,6 +97,13 @@ pub struct FloatStyle {
     pub locked: bool,
     /// 水平偏移（逻辑像素）：拖动时改它，文字以屏宽中心 + 偏移为居中点
     pub offset_x: i32,
+    /// 是否显示浮层顶部「在线人数 + 成员头像」一行（托盘可开关，默认关）
+    pub show_members: bool,
+    /// 在线成员面板左上角位置（逻辑像素），拖动时改它
+    pub members_x: i32,
+    pub members_y: i32,
+    /// 在线成员面板是否锁定：锁定时鼠标穿透、不可拖；解锁后才能拖动定位
+    pub members_locked: bool,
 }
 
 impl Default for FloatStyle {
@@ -116,6 +123,10 @@ impl Default for FloatStyle {
             hold_ms: 6000,
             locked: true,
             offset_x: 0,
+            show_members: false,
+            members_x: 24,
+            members_y: 96,
+            members_locked: true,
         }
     }
 }
@@ -179,6 +190,9 @@ impl FloatStyle {
         self.hold_ms = self.hold_ms.clamp(800, 30_000);
         // 8K 屏也够用了：再大就说明是坏数据
         self.offset_x = self.offset_x.clamp(-OFFSET_LIMIT, OFFSET_LIMIT);
+        // 成员面板位置：先按屏幕外沿留点余量夹住，实际绘制时再按屏幕尺寸二次夹
+        self.members_x = self.members_x.clamp(-200, 8000);
+        self.members_y = self.members_y.clamp(-200, 8000);
     }
 
     pub fn is_lyrics(&self) -> bool {
@@ -206,14 +220,25 @@ impl FloatStyle {
         ((self.font_size as f64) * 1.5).round() as i32
     }
 
-    /// 悬浮层表面高度：歌词模式按显示行数算，跑马灯模式按轨道数算。
+    /// 成员头像那一行占的高度（不显示时为 0）。
+    pub fn members_height(&self) -> i32 {
+        if self.show_members {
+            self.line_height()
+        } else {
+            0
+        }
+    }
+
+    /// 悬浮层表面高度：歌词模式按显示行数算，跑马灯模式按轨道数算；
+    /// 打开「在线成员」时额外留一行给头像带。
     pub fn surface_height(&self) -> u32 {
         let rows = if self.is_lyrics() {
             self.lines.max(1)
         } else {
             self.lanes.max(1)
         };
-        (rows as i32 * self.line_height() + self.line_height() / 2).max(32) as u32
+        let base = rows as i32 * self.line_height() + self.line_height() / 2;
+        base.max(32) as u32
     }
 
     /// 界面上显示当前值的短标签，例如「歌词 · 36px · 圆体」。

@@ -195,6 +195,7 @@ pub fn dispatch(ctx: &CommandContext, name: &str, args: &Value) -> anyhow::Resul
             Ok(ok())
         }
         "danmu-status" => Ok(ctx.danmu.status()),
+        "danmu-members" => Ok(ctx.danmu.members()),
         "danmu-send" => {
             ctx.danmu.send(&text(args, "msg"))?;
             Ok(ok())
@@ -402,6 +403,14 @@ fn register_all(reg: &mut Registry, ctx: &Option<CommandContext>) {
         ctx,
         "danmu-status",
         "查看弹幕统计与最近消息",
+        t0,
+        none(),
+    );
+    add(
+        reg,
+        ctx,
+        "danmu-members",
+        "查看房间在线人数与成员（含头像）",
         t0,
         none(),
     );

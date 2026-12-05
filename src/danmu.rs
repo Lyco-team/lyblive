@@ -36,6 +36,19 @@ pub struct DanmuItem {
     pub gift_icon: String,
 }
 
+/// 房间里出现过的人（弹幕/礼物/进场都算），用于「在线成员」头像墙。
+/// 以用户名为键去重，ts 记录最后一次出现时间；face 可能为空。
+#[derive(Clone, Debug)]
+pub struct Member {
+    pub user: String,
+    pub face: String,
+    pub ts: u64,
+    pub kind: String,
+}
+
+/// 成员表上限：房间再火也就留最近这批，避免内存随开播时长线性膨胀。
+const MAX_MEMBERS: usize = 500;
+
 /// 解析后的原始消息；非礼物类消息的 gift_* 字段为空。
 #[derive(Default)]
 struct Parsed {
@@ -222,6 +235,8 @@ pub struct Stats {
     pub popularity: u64,
     pub words: BTreeMap<String, u64>,
     pub recent: VecDeque<DanmuItem>,
+    /// 房间内出现过的成员（用户名 -> 最近一次出现）
+    pub members: BTreeMap<String, Member>,
 }
 
 impl Default for Stats {
@@ -233,8 +248,23 @@ impl Default for Stats {
             popularity: 0,
             words: BTreeMap::new(),
             recent: VecDeque::with_capacity(300),
+            members: BTreeMap::new(),
         }
     }
+}
+
+/// 把成员表按「最后出现时间倒序」导出成 JSON 数组，最多 limit 条。
+fn members_json(members: &BTreeMap<String, Member>, limit: usize) -> Vec<Value> {
+    let mut list: Vec<&Member> = members.values().collect();
+    list.sort_by(|a, b| b.ts.cmp(&a.ts).then_with(|| a.user.cmp(&b.user)));
+    list.truncate(limit);
+    list.into_iter()
+        .map(|m| {
+            json!({
+                "user": m.user, "face": m.face, "ts": m.ts, "kind": m.kind,
+            })
+        })
+        .collect()
 }
 
 struct Runtime {
@@ -298,6 +328,7 @@ impl DanmuHub {
             .into_iter()
             .map(|(word, count)| json!({"word": word, "count": count}))
             .collect();
+        let members = members_json(&r.stats.members, 60);
         json!({
             "ok": true,
             "running": r.running,
@@ -305,12 +336,31 @@ impl DanmuHub {
             "ownRoom": r.own_room,
             "foreignRoom": r.own_room > 0 && r.room_id > 0 && r.room_id != r.own_room,
             "startedAt": if r.started_at > 0 { Value::from(r.started_at) } else { Value::Null },
+            // 在线人数：心跳包里的人气值（和网页「人气」同一来源）
+            "online": r.stats.popularity,
+            // 房间里出现过的人（去重），最新出现的排前面
+            "memberCount": r.stats.members.len(),
+            "members": members,
             "stats": {
                 "danmu": r.stats.danmu, "gift": r.stats.gift,
                 "enter": r.stats.enter, "popularity": r.stats.popularity,
                 "topKeywords": keywords,
             },
             "recent": recent,
+        })
+    }
+
+    /// 在线人数 + 房间成员（含头像 URL），供前端头像墙 / 悬浮层读取。
+    pub fn members(&self) -> Value {
+        let r = self.inner.read().unwrap();
+        let list = members_json(&r.stats.members, 200);
+        json!({
+            "ok": true,
+            "running": r.running,
+            "roomId": r.room_id,
+            "online": r.stats.popularity,
+            "count": r.stats.members.len(),
+            "members": list,
         })
     }
 
@@ -417,6 +467,29 @@ impl DanmuHub {
                     .collect();
                 if w.chars().count() >= 2 {
                     *r.stats.words.entry(w).or_insert(0) += 1;
+                }
+            }
+        }
+        // 记一笔「房间里出现过的人」：弹幕/礼物/进场都算，同一用户按最新时间覆盖
+        if !item.user.trim().is_empty() && matches!(item.kind.as_str(), "danmu" | "gift" | "enter") {
+            r.stats.members.insert(
+                item.user.clone(),
+                Member {
+                    user: item.user.clone(),
+                    face: item.face.clone(),
+                    ts: item.ts,
+                    kind: item.kind.clone(),
+                },
+            );
+            if r.stats.members.len() > MAX_MEMBERS {
+                if let Some(oldest) = r
+                    .stats
+                    .members
+                    .iter()
+                    .min_by_key(|(_, m)| m.ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    r.stats.members.remove(&oldest);
                 }
             }
         }

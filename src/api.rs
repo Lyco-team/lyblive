@@ -210,6 +210,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/live/stop", post(live_stop))
         .route("/api/stream-key", get(stream_key))
         .route("/api/danmu/status", get(danmu_status))
+        .route("/api/danmu/members", get(danmu_members))
         .route("/api/danmu/start", post(danmu_start))
         .route("/api/danmu/stop", post(danmu_stop))
         .route("/api/danmu/send", post(danmu_send))
@@ -234,6 +235,7 @@ get0!(session, "session");
 get0!(room, "room");
 get0!(partitions, "partitions");
 get0!(danmu_status, "danmu-status");
+get0!(danmu_members, "danmu-members");
 get0!(danmu_stop, "danmu-stop");
 get0!(commands, "commands");
 get0!(config, "config");

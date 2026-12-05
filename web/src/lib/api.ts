@@ -153,6 +153,26 @@ export interface DanmuItem {
   giftIcon?: string;
 }
 
+export interface DanmuMember {
+  user: string;
+  /** 头像 URL（B 站 CDN），可能为空 */
+  face?: string;
+  ts: number;
+  /** 最后一次出现的消息类型：danmu / gift / enter */
+  kind: string;
+}
+
+export interface DanmuMembersResponse {
+  ok: true;
+  running: boolean;
+  roomId: number;
+  /** 在线人数（心跳人气值） */
+  online: number;
+  /** 房间里出现过的成员数 */
+  count: number;
+  members: DanmuMember[];
+}
+
 export interface DanmuStatusResponse {
   ok: true;
   running: boolean;
@@ -300,6 +320,7 @@ export const api = {
 
   // 弹幕
   danmuStatus: () => request<DanmuStatusResponse>("/api/danmu/status"),
+  danmuMembers: () => request<DanmuMembersResponse>("/api/danmu/members"),
   danmuStart: (roomId?: number) =>
     request<OkResponse>("/api/danmu/start", postJson(roomId === undefined ? {} : { roomId })),
   danmuStop: () => request<OkResponse>("/api/danmu/stop", postJson({})),
