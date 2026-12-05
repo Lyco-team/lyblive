@@ -199,9 +199,8 @@ struct Drag {
 
 /// 在线成员面板的一次拖动：记下按下点与面板起始像素位置。
 struct MemberDrag {
-    start: (f64, f64),
-    x0: i32,
-    y0: i32,
+    /// 上一次指针的全局逻辑坐标（= 当前表面原点 + 表面内坐标）
+    last_global: (f64, f64),
 }
 
 /// 一条歌词在生命末端的透明度曲线（纯函数，便于单测）。
@@ -278,12 +277,18 @@ impl App {
         self.pump_input();
 
         // 在线人数/成员快照变了也要重画（成员头像带是静态内容）
+        let mut member_changed = false;
         {
             let board = self.board.lock().unwrap();
             if board.rev != self.board_rev {
                 self.board_rev = board.rev;
                 self.dirty = true;
+                member_changed = true;
             }
+        }
+        if member_changed {
+            // 成员数量/在线数变化 → 宽度自适应，重新摆一次小窗
+            self.apply_member_geometry_quiet();
         }
 
         if !self.animating() && !self.dirty {
@@ -634,8 +639,26 @@ impl App {
 
     /// 成员面板宽高（逻辑像素）：宽度固定够放下「在线 N · M 人」+ 一排头像。
     fn member_panel_size(&self) -> (u32, u32) {
+        // 宽度按内容自适应：固定 640 时内容左对齐，拖到最右只会让左边缘贴到
+        // screen-w，内容仍停在左侧、右边一大片透明，看起来就「拖不到右边」。
+        // 改成按「在线 N · M 人 + 头像」实测宽度后，x 上限 = screen-w，
+        // 内容右边缘正好贴屏幕右侧。
         let h = self.style.line_height().max(24) as u32;
-        let w = 640u32.min(self.screen.0.max(320) as u32);
+        let row_h = self.style.line_height() as f64;
+        let px = ((self.style.font_size as f64) * 0.6).round().max(13.0) as i32;
+        let family = self.style.family();
+        let (online, total) = {
+            let board = self.board.lock().unwrap();
+            (board.online, board.members.len())
+        };
+        let label = format!("在线 {} · {} 人", online, total);
+        let label_w = measure_text_width(&label, family, px);
+        let r = (row_h * 0.34).max(8.0);
+        let gap = (r * 0.55).max(3.0);
+        let avatars = total.min(12) as f64;
+        let content = 12.0 + label_w + 14.0 + avatars * (2.0 * r + gap) + 12.0;
+        let maxw = self.screen.0.max(320) as f64;
+        let w = content.ceil().clamp(120.0, maxw) as u32;
         (w, h)
     }
 
@@ -728,6 +751,17 @@ impl App {
 }
 
 /// 一行最基础的版式：加粗、按字号绝对大小、可选字族。
+/// 用一次性 1x1 cairo 表面量出文本像素宽度，供成员窗自适应宽度使用。
+fn measure_text_width(text: &str, family: Option<&str>, px: i32) -> f64 {
+    if let Ok(surf) = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1) {
+        if let Ok(cr) = cairo::Context::new(&surf) {
+            let layout = build_layout(&cr, text, family, px);
+            return layout.pixel_size().0 as f64;
+        }
+    }
+    text.chars().count() as f64 * px as f64 * 0.6
+}
+
 fn build_layout(cr: &cairo::Context, text: &str, family: Option<&str>, px: i32) -> pango::Layout {
     let layout = pangocairo::functions::create_layout(cr);
     layout.set_text(text);
@@ -1202,9 +1236,10 @@ impl PointerHandler for App {
                             continue;
                         }
                         self.member_drag = Some(MemberDrag {
-                            start: event.position,
-                            x0: self.style.members_x,
-                            y0: self.style.members_y,
+                            last_global: (
+                                self.style.members_x as f64 + event.position.0,
+                                self.style.members_y as f64 + event.position.1,
+                            ),
                         });
                         self.member_unlocked_at = Instant::now();
                         eprintln!("lyblive float: 开始拖动成员窗");
@@ -1213,14 +1248,25 @@ impl PointerHandler for App {
                         self.member_unlocked_at = Instant::now();
                     }
                     PointerEventKind::Motion { .. } => {
-                        let Some(drag) = self.member_drag.as_ref() else {
-                            continue;
+                        let (dx, dy) = {
+                            let Some(drag) = self.member_drag.as_mut() else {
+                                continue;
+                            };
+                            // 表面会跟随拖动而移动，表面内坐标随之抵消；
+                            // 直接用 (当前内坐标 - 起始内坐标) 会在表面跟上后增量为 0 而卡住（拖不动的根因）。
+                            // 这里用「上一帧设定的表面原点 + 本次内坐标」重建指针全局位置，再求增量，可稳定累积。
+                            let o_prev = (self.style.members_x as f64, self.style.members_y as f64);
+                            let p_cur = (o_prev.0 + event.position.0, o_prev.1 + event.position.1);
+                            let dx = p_cur.0 - drag.last_global.0;
+                            let dy = p_cur.1 - drag.last_global.1;
+                            drag.last_global = p_cur;
+                            (dx, dy)
                         };
-                        let dx = event.position.0 - drag.start.0;
-                        let dy = event.position.1 - drag.start.1;
-                        self.style.members_x = (drag.x0 as f64 + dx).round() as i32;
-                        self.style.members_y = (drag.y0 as f64 + dy).round() as i32;
-                        self.apply_member_geometry_quiet();
+                        if dx != 0.0 || dy != 0.0 {
+                            self.style.members_x = (self.style.members_x as f64 + dx).round() as i32;
+                            self.style.members_y = (self.style.members_y as f64 + dy).round() as i32;
+                            self.apply_member_geometry_quiet();
+                        }
                         self.member_unlocked_at = Instant::now();
                     }
                     PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
