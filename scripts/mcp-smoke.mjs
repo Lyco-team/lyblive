@@ -137,7 +137,7 @@ try {
   const listed = get(2)
   const tools = listed.result && listed.result.tools
   assert(Array.isArray(tools), 'tools/list did not return an array')
-  assert(tools.length === 19, 'expected 19 visible tools, got ' + tools.length)
+  assert(tools.length === 21, 'expected 21 visible tools, got ' + tools.length)
   assert(tools.every((t) => typeof t.name === 'string' && t.inputSchema && t.inputSchema.type === 'object'), 'malformed tool schema')
   const names = tools.map((t) => t.name)
   assert(names.indexOf('commands') === -1, 'hidden commands tool leaked into tools/list')
@@ -145,7 +145,7 @@ try {
   const liveStart = tools.find((t) => t.name === 'live-start')
   assert(/\[safety: T1 confirm\]/.test(liveStart.description), 'live-start missing T1 safety annotation')
   // 单一注册表契约：--schema 是 CLI/TUI/MCP 的共同事实来源，逐项防止 Agent 工具面漂移。
-  assert(Array.isArray(schema) && schema.length === 20, 'expected 20 commands in --schema')
+  assert(Array.isArray(schema) && schema.length === 22, 'expected 22 commands in --schema')
   const schemaByName = new Map(schema.map((c) => [c.name, c]))
   const hiddenNames = schema.filter((c) => c.hidden).map((c) => c.name).sort()
   assert(hiddenNames.join(',') === 'commands', 'hidden command set changed: ' + hiddenNames.join(','))
@@ -184,7 +184,7 @@ try {
   assert(confirmCount > 0 && confirmCount < tools.length, 'expected a mix of read_only and confirm tiers')
   // 白名单必须只指向注册表里可见的 T1 命令；文档列表必须与源码常量逐项一致。
   const confirmNames = schema.filter((c) => !c.hidden && c.schema.safety === 'confirm').map((c) => c.name).sort()
-  assert(agentAllowed.length === 7, 'AGENT_ALLOWED size changed: ' + agentAllowed.length)
+  assert(agentAllowed.length === 8, 'AGENT_ALLOWED size changed: ' + agentAllowed.length)
   assert(agentAllowed.join(',') === parseDocList(readmeText, 'MCP Agent').join(','), 'README Agent whitelist drift')
   assert(agentAllowed.join(',') === parseDocList(mcpDocText, '允许').join(','), 'docs/MCP.md Agent whitelist drift')
   for (const name of agentAllowed) {

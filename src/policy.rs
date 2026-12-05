@@ -17,12 +17,13 @@ impl SafetyPolicy for Local {
 }
 
 pub struct Agent;
-/// 允许 Agent 调用的写操作；开播/停播/发送弹幕刻意排除，需人类在 Web/CLI 执行。
+/// 直接发送/开播/停播仍排除；弹幕只能走逐条确认命令。
 pub const AGENT_ALLOWED: &[&str] = &[
     "login-qrcode",
     "login-poll",
     "danmu-start",
     "danmu-stop",
+    "danmu-request-send",
     "title",
     "area",
     "announcement",

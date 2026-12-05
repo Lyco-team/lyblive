@@ -1,6 +1,6 @@
 # lyblive · B 站直播助手
 
-lyblive 是一个面向 AI 与跨平台的 B 站直播助手原型：用 Rust 和 lilyco 维护**一份 20 条命令注册表**，同时派生 CLI、TUI、MCP stdio 服务和自建 axum Web 控制台；Web 前端使用 React 19、Tailwind 4 与 shadcn 组件。
+lyblive 是一个面向 AI 与跨平台的 B 站直播助手原型：用 Rust 和 lilyco 维护**一份 22 条命令注册表**，同时派生 CLI、TUI、MCP stdio 服务和自建 axum Web 控制台；Web 前端使用 React 19、Tailwind 4 与 shadcn 组件。
 
 当前版本 0.3.9 已包含 Linux 桌面常驻形态：Wayland 下用 **layer-shell Overlay 层**，**全屏游戏上也能看到弹幕且背景透明**；X11 会话回退 GTK DOCK。弹幕链路的发送者头像、礼物图标/数量、进场事件的用户名与类型解析均已修复；分区选择为**可搜索下拉**，页面打开时若监控停止会**自动恢复一次**。它没有内置 B 站账号、不会替用户扫码，也不提供签名安装包或 Android APK；跨平台能力体现在纯 Rust 命令面、条件依赖、feature 门控、本机 Linux / Windows GNU / Android（arm64 与 x86_64）产物与 CI 构建矩阵中。
 
@@ -109,7 +109,7 @@ lyblive --mcp                   # MCP stdio 服务，供 Agent 调用
 lyblive --tui                   # TUI
 lyblive health --json           # CLI 只读命令
 lyblive commands --json         # 导出完整命令描述
-lyblive --schema                # CLI/TUI/MCP 共用的 20 条命令 schema
+lyblive --schema                # CLI/TUI/MCP 共用的 22 条命令 schema
 lyblive --version
 ~~~
 
@@ -121,7 +121,7 @@ LILYCO_UI 可设为 cli、tui、web、mcp；设为 cli 且无参数时显示帮�
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | lyblive --mcp
 ~~~
 
-tools/list 返回 19 个可见工具；内部命令 commands 被隐藏。MCP Agent 白名单只允许 login-qrcode、login-poll、danmu-start、danmu-stop、title、area、announcement 这些 T1 写操作；live-start、live-stop、danmu-send、config-set、login-logout 会被安全门拒绝（白名单与 docs/MCP.md、src/policy.rs 由 mcp-smoke.mjs 三方逐项校验），需由人在 Web 或 CLI 中操作。完整协议见 docs/MCP.md；`node scripts/mcp-smoke.mjs` 还会以同一二进制的 `--schema` 为基准，逐项比对可见工具的名称、描述、T1 安全标注与 inputSchema 参数类型/required，并活体验证白名单内 `danmu-stop` 放行、白名单外 `login-logout` 拒绝，防止 Agent 契约漂移。
+tools/list 返回 21 个可见工具；内部命令 commands 被隐藏。MCP Agent 白名单只允许 login-qrcode、login-poll、danmu-start、danmu-stop、danmu-request-send、title、area、announcement 这些 T1 写操作；live-start、live-stop、danmu-send、config-set、login-logout 会被安全门拒绝（白名单与 docs/MCP.md、src/policy.rs 由 mcp-smoke.mjs 三方逐项校验），需由人在 Web 或 CLI 中操作。完整协议见 docs/MCP.md；`node scripts/mcp-smoke.mjs` 还会以同一二进制的 `--schema` 为基准，逐项比对可见工具的名称、描述、T1 安全标注与 inputSchema 参数类型/required，并活体验证白名单内 `danmu-stop` 放行、白名单外 `login-logout` 拒绝，防止 Agent 契约漂移。
 
 ## HTTP API
 

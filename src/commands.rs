@@ -196,6 +196,27 @@ pub fn dispatch(ctx: &CommandContext, name: &str, args: &Value) -> anyhow::Resul
         }
         "danmu-status" => Ok(ctx.danmu.status()),
         "danmu-members" => Ok(ctx.danmu.members()),
+        "danmu-request-send" => {
+            let target = args
+                .get("room-id")
+                .and_then(Value::as_i64)
+                .or_else(|| args.get("room-id").and_then(Value::as_str)?.parse().ok())
+                .filter(|id| *id > 0)
+                .ok_or_else(|| anyhow::anyhow!("需要明确指定自己的直播间"))?;
+            let message = text(args, "msg");
+            let message = crate::danmu_approval::validate_message(&message)?;
+            let session = state.require_login()?;
+            if state.room_id(None)? != target {
+                anyhow::bail!("只能申请向自己的直播间发弹幕");
+            }
+            crate::danmu_approval::approve_then_send(
+                target,
+                message,
+                crate::danmu_approval::ask_owner,
+                |room, approved| ctx.danmu.send_after_approval(&session, room, approved),
+            )?;
+            Ok(json!({"ok": true, "sent": true, "roomId": target}))
+        }
         "danmu-send" => {
             ctx.danmu.send(&text(args, "msg"))?;
             Ok(ok())
@@ -422,6 +443,17 @@ fn register_all(reg: &mut Registry, ctx: &Option<CommandContext>) {
         t1,
         vec![text_arg("msg", "弹幕文本", true)],
     );
+    add(
+        reg,
+        ctx,
+        "danmu-request-send",
+        "申请向自己的直播间发一条弹幕（仅在本人确认后发送一次）",
+        t1,
+        vec![
+            text_arg("room-id", "自己的直播间号", true),
+            text_arg("msg", "拟发送的弹幕原文", true),
+        ],
+    );
     add(reg, ctx, "config", "查看本地配置（不返回凭据）", t0, none());
     add(
         reg,
@@ -504,9 +536,23 @@ mod tests {
     }
 
     #[test]
+    fn approval_request_with_no_login_does_not_send_or_open_dialog() {
+        let error = dispatch(
+            &context(),
+            "danmu-request-send",
+            &json!({
+                "room-id": "42", "msg": "smoke test", "approved": true
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("尚未登录"), "{error}");
+    }
+
+    #[test]
     fn schema_contains_all_agent_visible_commands() {
         let reg = schema_registry();
-        assert_eq!(reg.iter().count(), 20);
+        assert_eq!(reg.iter().count(), 22);
         assert!(reg.get("health").is_some());
         assert!(reg.get("commands").unwrap().hidden);
     }
@@ -577,7 +623,7 @@ mod tests {
         );
         assert_eq!(
             allowed.len(),
-            7,
+            8,
             "explicit Agent write whitelist size changed"
         );
         for tier in [SafetyTier::Token, SafetyTier::NeverAuto] {
@@ -626,8 +672,8 @@ mod tests {
         let (agent_ctx, agent_dir) = unique_context("agent");
         let local = build_registry(local_ctx, Arc::new(Local));
         let agent = build_registry(agent_ctx, Arc::new(Agent));
-        assert_eq!(local.iter().count(), 20);
-        assert_eq!(agent.iter().count(), 20);
+        assert_eq!(local.iter().count(), 22);
+        assert_eq!(agent.iter().count(), 22);
         for cmd in local.iter().chain(agent.iter()) {
             assert!(
                 cmd.handler.is_some(),

@@ -3,6 +3,7 @@ mod assets;
 mod bili;
 mod commands;
 mod danmu;
+mod danmu_approval;
 #[cfg(feature = "desktop")]
 mod desktop;
 #[cfg(feature = "obs")]

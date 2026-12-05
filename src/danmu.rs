@@ -439,6 +439,31 @@ impl DanmuHub {
         Ok(())
     }
 
+    /// Use the room and login that the owner saw in the confirmation, not the current monitored room.
+    pub fn send_after_approval(
+        &self,
+        original: &crate::state::LoginSession,
+        room: i64,
+        text: &str,
+    ) -> Result<()> {
+        let wbi = self.state.wbi_keys()?;
+        if self.state.room_id(None)? != room {
+            anyhow::bail!("登录房间已变更，未发送弹幕");
+        }
+        let current = self.state.require_login()?;
+        if current.uid != original.uid
+            || current.cookie != original.cookie
+            || current.csrf != original.csrf
+            || current.room_id != room
+            || original.csrf.trim().is_empty()
+        {
+            anyhow::bail!("登录状态已变更或不完整，未发送弹幕");
+        }
+        self.state
+            .api()
+            .send_danmu(&original.cookie, room, text, &wbi)
+    }
+
     fn request_stop_locked(&self, r: &mut Runtime) {
         r.stop = true;
         r.running = false;
@@ -471,7 +496,8 @@ impl DanmuHub {
             }
         }
         // 记一笔「房间里出现过的人」：弹幕/礼物/进场都算，同一用户按最新时间覆盖
-        if !item.user.trim().is_empty() && matches!(item.kind.as_str(), "danmu" | "gift" | "enter") {
+        if !item.user.trim().is_empty() && matches!(item.kind.as_str(), "danmu" | "gift" | "enter")
+        {
             r.stats.members.insert(
                 item.user.clone(),
                 Member {
