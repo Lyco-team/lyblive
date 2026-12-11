@@ -1305,4 +1305,19 @@ mod tests {
         assert_eq!(s["onliners"].as_array().unwrap()[0]["user"], "在线的人");
         assert_eq!(s["onliners"].as_array().unwrap().len(), 1);
     }
+
+    /// 端到端协议测试：从 wss 二进制帧（op=5 JSON）解出 ONLINE_RANK_V2，
+    /// 确认真实的「wss → decode_frames → onliners → API」链路通，而不只是 mock。
+    #[test]
+    fn decodes_online_rank_from_wss_frame() {
+        let hub = DanmuHub::new(state());
+        let payload = r#"{"cmd":"ONLINE_RANK_V2","data":{"list":[{"uname":"真·在线榜一","face":"","rank":1}],"rank_type":"gold-rank"}}"#;
+        let frame = packet(5, payload.as_bytes());
+        let items = hub.decode_frames(&frame, 0).unwrap();
+        // 高能榜帧不进 recent，返回空列表，但状态里已记下榜单
+        assert!(items.iter().all(|x| x.is_none()));
+        let s = hub.status();
+        assert_eq!(s["onliners"].as_array().unwrap()[0]["user"], "真·在线榜一");
+        assert_eq!(s["onlinerCount"], 1, "名单到齐后总数兜底");
+    }
 }
