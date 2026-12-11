@@ -248,6 +248,19 @@ impl ksni::Tray for Tray {
             }
             .into(),
             StandardItem {
+                label: if style.show_online_only {
+                    "成员来源：仅高能榜在线（点击切回全部历史）".into()
+                } else {
+                    "成员来源：全部历史（点击只看高能榜在线）".into()
+                },
+                visible: self.style_enabled,
+                activate: Box::new(|this: &mut Self| {
+                    this.patch(|style| style.show_online_only = !style.show_online_only);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
                 label: if style.members_locked {
                     "成员窗：已锁定（点击解锁拖动）".into()
                 } else {

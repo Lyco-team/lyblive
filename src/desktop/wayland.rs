@@ -128,8 +128,50 @@ struct MemberView {
 #[derive(Default)]
 struct MemberBoard {
     online: u64,
+    /// 进过房间的历史成员（去重，可能几百人）
     members: Vec<MemberView>,
+    /// 高能榜在线观众（B 站唯一能拿到的「当前在线」近似源，按排名）
+    onliners: Vec<MemberView>,
+    onliner_count: u64,
     rev: u64,
+}
+
+/// 从 `/api/danmu/status` 的成员数组（members 或 onliners）构造展示条目。
+/// 头像按需下载并缓存；face 为空或下载失败时回退首字色块。
+fn members_from_json(
+    value: Option<&serde_json::Value>,
+    client: &reqwest::blocking::Client,
+    cache: &mut std::collections::HashMap<String, Avatar>,
+) -> Vec<MemberView> {
+    let Some(arr) = value.and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|m| {
+            let user = m.get("user")?.as_str()?;
+            if user.is_empty() {
+                return None;
+            }
+            let face = m.get("face").and_then(|f| f.as_str()).unwrap_or("");
+            let avatar = if face.is_empty() {
+                None
+            } else if let Some(a) = cache.get(face) {
+                Some(a.clone())
+            } else {
+                let decoded = fetch_avatar(client, face);
+                if let Some(a) = &decoded {
+                    if cache.len() < 256 {
+                        cache.insert(face.to_string(), a.clone());
+                    }
+                }
+                decoded
+            };
+            Some(MemberView {
+                user: user.to_string(),
+                avatar,
+            })
+        })
+        .collect()
 }
 
 /// 下载并解码一位成员的头像，缩到最长边 64 的 RGBA 缩略图；失败返回 None（回退首字色块）。
@@ -668,9 +710,18 @@ impl App {
         let family = self.style.family();
         let (online, total) = {
             let board = self.board.lock().unwrap();
-            (board.online, board.members.len())
+            let total = if self.style.show_online_only {
+                board.onliners.len()
+            } else {
+                board.members.len()
+            };
+            (board.online, total)
         };
-        let label = format!("在线 {} · {} 人", online, total);
+        let label = if self.style.show_online_only {
+            format!("在线 {} · 高能榜 {} 人", online, total)
+        } else {
+            format!("在线 {} · {} 人", online, total)
+        };
         let label_w = measure_text_width(&label, family, px);
         let r = (row_h * 0.34).max(8.0);
         let gap = (r * 0.55).max(3.0);
@@ -920,7 +971,17 @@ fn draw_members(cr: &cairo::Context, style: &FloatStyle, board: &MemberBoard, wi
     let global = style.opacity.clamp(0.0, 1.0);
     let mut x = 12.0;
 
-    let label = format!("在线 {} · {} 人", board.online, board.members.len());
+    let shown: &[MemberView] = if style.show_online_only {
+        &board.onliners
+    } else {
+        &board.members
+    };
+    let total = shown.len();
+    let label = if style.show_online_only {
+        format!("在线 {} · 高能榜 {} 人", board.online, total)
+    } else {
+        format!("在线 {} · {} 人", board.online, total)
+    };
     let layout = build_layout(cr, &label, family, px);
     let (lw, lh) = layout.pixel_size();
     cr.move_to(x, cy - lh as f64 / 2.0);
@@ -936,9 +997,8 @@ fn draw_members(cr: &cairo::Context, style: &FloatStyle, board: &MemberBoard, wi
     let gap = (r * 0.55).max(3.0);
     let avail = (width as f64 - x - 12.0).max(0.0);
     let max_av = ((avail / (2.0 * r + gap)).floor()).max(0.0) as usize;
-    let total = board.members.len();
     let show = total.min(max_av);
-    for m in board.members.iter().take(show) {
+    for m in shown.iter().take(show) {
         let cx = x + r;
         let mut drawn = false;
         if let Some(av) = &m.avatar {
@@ -1499,49 +1559,32 @@ pub fn run(port: u16) -> Result<()> {
                 };
                 // 在线人数 / 成员快照：与弹幕无关，独立更新（房间在播才有 online）
                 let online = body.get("online").and_then(|v| v.as_u64()).unwrap_or(0);
-                let members: Vec<MemberView> = body
-                    .get("members")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|m| {
-                                let u = m.get("user").and_then(|x| x.as_str())?;
-                                if u.is_empty() {
-                                    return None;
-                                }
-                                let face = m.get("face").and_then(|f| f.as_str()).unwrap_or("");
-                                let avatar = if face.is_empty() {
-                                    None
-                                } else if let Some(a) = avatar_cache.get(face) {
-                                    Some(a.clone())
-                                } else {
-                                    let decoded = fetch_avatar(&client, face);
-                                    if let Some(a) = &decoded {
-                                        if avatar_cache.len() < 256 {
-                                            avatar_cache.insert(face.to_string(), a.clone());
-                                        }
-                                    }
-                                    decoded
-                                };
-                                Some(MemberView {
-                                    user: u.to_string(),
-                                    avatar,
-                                })
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let members = members_from_json(body.get("members"), &client, &mut avatar_cache);
+                // 高能榜在线观众：同样复用头像缓存
+                let onliners = members_from_json(body.get("onliners"), &client, &mut avatar_cache);
+                let onliner_count = body
+                    .get("onlinerCount")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
                 {
                     let mut b = board.lock().unwrap();
                     let changed = b.online != online
+                        || b.onliner_count != onliner_count
                         || b.members.len() != members.len()
+                        || b.onliners.len() != onliners.len()
                         || b.members
                             .iter()
                             .zip(members.iter())
+                            .any(|(a, c)| a.user != c.user)
+                        || b.onliners
+                            .iter()
+                            .zip(onliners.iter())
                             .any(|(a, c)| a.user != c.user);
                     if changed {
                         b.online = online;
+                        b.onliner_count = onliner_count;
                         b.members = members;
+                        b.onliners = onliners;
                         b.rev = b.rev.wrapping_add(1);
                     }
                 }

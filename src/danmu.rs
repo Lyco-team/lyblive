@@ -49,6 +49,19 @@ pub struct Member {
 /// 成员表上限：房间再火也就留最近这批，避免内存随开播时长线性膨胀。
 const MAX_MEMBERS: usize = 500;
 
+/// 高能榜（在线观众）条目：与「历史成员」分开存，避免把进过房间的人误当在线。
+/// 3 个字段：用户名、头像、排名（浮层只用这三项；贡献分 score 类型在数字/字符串
+/// 之间漂移且没有展示需求，刻意不收）。
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Onliner {
+    pub user: String,
+    pub face: String,
+    pub rank: i64,
+}
+
+/// 高能榜上限：B 站通常只推前 N 名，留 200 足够兜住变体。
+const MAX_ONLINERS: usize = 200;
+
 /// 解析后的原始消息；非礼物类消息的 gift_* 字段为空。
 #[derive(Default)]
 struct Parsed {
@@ -237,6 +250,10 @@ pub struct Stats {
     pub recent: VecDeque<DanmuItem>,
     /// 房间内出现过的成员（用户名 -> 最近一次出现）
     pub members: BTreeMap<String, Member>,
+    /// 高能榜在线观众（按排名升序，独立于历史成员）
+    pub onliners: Vec<Onliner>,
+    /// 高能榜总人数（ONLINE_RANK_COUNT）
+    pub onliner_count: u64,
 }
 
 impl Default for Stats {
@@ -249,8 +266,22 @@ impl Default for Stats {
             words: BTreeMap::new(),
             recent: VecDeque::with_capacity(300),
             members: BTreeMap::new(),
+            onliners: Vec::new(),
+            onliner_count: 0,
         }
     }
+}
+
+/// 把高能榜按排名升序导出成 JSON 数组。
+fn onliners_json(list: &[Onliner]) -> Vec<Value> {
+    list.iter()
+        .take(MAX_ONLINERS)
+        .map(|o| {
+            json!({
+                "user": o.user, "face": o.face, "rank": o.rank,
+            })
+        })
+        .collect()
 }
 
 /// 把成员表按「最后出现时间倒序」导出成 JSON 数组，最多 limit 条。
@@ -339,6 +370,9 @@ impl DanmuHub {
             // 在线人数：心跳包里的人气值（和网页「人气」同一来源）
             "online": r.stats.popularity,
             // 房间里出现过的人（去重），最新出现的排前面
+            // 高能榜在线观众：与历史成员分开导出，前端/浮层按需选用
+            "onliners": onliners_json(&r.stats.onliners),
+            "onlinerCount": r.stats.onliner_count,
             "memberCount": r.stats.members.len(),
             "members": members,
             "stats": {
@@ -359,6 +393,8 @@ impl DanmuHub {
             "running": r.running,
             "roomId": r.room_id,
             "online": r.stats.popularity,
+            "onliners": onliners_json(&r.stats.onliners),
+            "onlinerCount": r.stats.onliner_count,
             "count": r.stats.members.len(),
             "members": list,
         })
@@ -699,8 +735,51 @@ impl DanmuHub {
         Ok(out)
     }
 
+    /// 更新高能榜在线观众：ONLINE_RANK_V2 给名单，ONLINE_RANK_COUNT 给总数。
+    /// 两者独立到达，所以各自只更新自己的字段，不互相覆盖。
+    fn update_online_rank(&self, cmd: &str, v: &Value) {
+        let data = obj(v, "data");
+        if cmd.starts_with("ONLINE_RANK_COUNT") {
+            let count = i64_val(data, "count").max(0) as u64;
+            self.inner.write().unwrap().stats.onliner_count = count;
+            return;
+        }
+        if !cmd.starts_with("ONLINE_RANK_V2") {
+            return;
+        }
+        let Some(list) = data.get("list").and_then(Value::as_array) else {
+            return;
+        };
+        let mut next: Vec<Onliner> = list
+            .iter()
+            .filter_map(|item| {
+                let user = str_val(item, "uname");
+                if user.is_empty() {
+                    return None;
+                }
+                Some(Onliner {
+                    user,
+                    face: str_val(item, "face"),
+                    rank: i64_val(item, "rank"),
+                })
+            })
+            .collect();
+        next.truncate(MAX_ONLINERS);
+        next.sort_by_key(|o| o.rank);
+        let mut r = self.inner.write().unwrap();
+        r.stats.onliners = next;
+        if r.stats.onliner_count == 0 {
+            r.stats.onliner_count = r.stats.onliners.len() as u64;
+        }
+    }
+
     fn parse_command(&self, v: &Value) -> Option<Parsed> {
         let cmd = str_val(v, "cmd");
+        // 高能榜：不进 recent/统计，单独更新 onliners（在 decode 循环里处理）
+        if cmd.starts_with("ONLINE_RANK") {
+            self.update_online_rank(&cmd, v);
+            return None;
+        }
         // B 站命令存在多种变体：DANMU_MSG:4:0:2:2:2:0、INTERACT_WORD_V2、
         // COMBO_SEND:... —— 必须用前缀匹配，精确比较会把观众消息整批丢掉。
         if cmd.starts_with("DANMU_MSG") {
@@ -1174,5 +1253,56 @@ mod tests {
         let got = hub.decode_frames(&framed, 0).unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].as_ref().unwrap().text, "hello");
+    }
+
+    #[test]
+    fn parses_online_rank_v2_and_count() {
+        let hub = DanmuHub::new(state());
+        let rank = json!({
+            "cmd": "ONLINE_RANK_V2",
+            "data": {"list": [
+                {"uname": "榜二", "face": "http://x/2.jpg", "rank": 2},
+                {"uname": "榜一", "face": "http://i1.hdslb.com/1.jpg", "rank": 1},
+                {"uname": "", "face": "", "rank": 3}
+            ], "rank_type": "gold-rank"}
+        });
+        hub.update_online_rank("ONLINE_RANK_V2", &rank);
+        let s = hub.status();
+        let list = s["onliners"].as_array().unwrap();
+        assert_eq!(list.len(), 2, "空用户名的条目要被过滤");
+        assert_eq!(list[0]["user"], "榜一", "按 rank 升序");
+        assert_eq!(list[0]["rank"], 1);
+        assert_eq!(s["onlinerCount"], 2, "名单到齐后总数兜底为名单长度");
+
+        let count = json!({"cmd": "ONLINE_RANK_COUNT", "data": {"count": 137}});
+        hub.update_online_rank("ONLINE_RANK_COUNT", &count);
+        assert_eq!(hub.status()["onlinerCount"], 137);
+        assert_eq!(hub.status()["onliners"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn onliners_are_separate_from_history_members() {
+        let hub = DanmuHub::new(state());
+        hub.push(DanmuItem {
+            ts: 1,
+            kind: "enter".into(),
+            user: "进过房间的人".into(),
+            face: String::new(),
+            text: "进入直播间".into(),
+            gift_name: String::new(),
+            gift_num: 0,
+            gift_icon: String::new(),
+        });
+        hub.update_online_rank(
+            "ONLINE_RANK_V2",
+            &json!({
+                "cmd": "ONLINE_RANK_V2",
+                "data": {"list": [{"uname": "在线的人", "rank": 1}]}
+            }),
+        );
+        let s = hub.status();
+        assert_eq!(s["memberCount"], 1, "历史成员表不受高能榜影响");
+        assert_eq!(s["onliners"].as_array().unwrap()[0]["user"], "在线的人");
+        assert_eq!(s["onliners"].as_array().unwrap().len(), 1);
     }
 }
