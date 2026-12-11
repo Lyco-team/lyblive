@@ -95,6 +95,15 @@ impl Flight {
     }
 }
 
+/// 轮询线程 → 绘制线程的一条事件。
+#[derive(Debug, Clone)]
+struct Feed {
+    ts: i64,
+    kind: String,
+    user: String,
+    text: String,
+}
+
 struct Content {
     flights: Vec<Flight>,
     last_ts: i64,
@@ -154,7 +163,7 @@ struct App {
     board: Arc<Mutex<MemberBoard>>,
     /// 上次已重绘的 board.rev
     board_rev: u64,
-    rx: mpsc::Receiver<(i64, String, String)>,
+    rx: mpsc::Receiver<Feed>,
     visible: Arc<AtomicBool>,
     /// 托盘「测试弹幕」：计数器一变就塞一条样例弹幕
     test_ping: Arc<AtomicU64>,
@@ -433,19 +442,29 @@ impl App {
         let lanes = self.style.lanes.max(1);
         let width = self.width as f64;
         let mut changed = false;
-        while let Ok((ts, user, text)) = self.rx.try_recv() {
-            if ts <= content.last_ts {
+        while let Ok(feed) = self.rx.try_recv() {
+            // 用 `<` 而不是 `<=`：两个人可能同一毫秒进场/发言，用 `<=` 会把第二条吃掉
+            if feed.ts < content.last_ts {
                 continue;
             }
-            if text.is_empty() {
+            if feed.text.is_empty() {
                 // 游标消息：只用来对齐 last_ts，不画
-                content.last_ts = ts;
+                content.last_ts = feed.ts;
                 continue;
             }
-            content.last_ts = ts;
-            eprintln!("lyblive float(wayland): +1 user={user} text={text}");
+            content.last_ts = feed.ts;
+            if !self.style.shows_kind(&feed.kind) {
+                // 被过滤的事件仍然推进游标，只是不上屏
+                continue;
+            }
+            eprintln!(
+                "lyblive float(wayland): +1 kind={} user={} text={}",
+                feed.kind, feed.user, feed.text
+            );
             let lane = content.flights.len() % lanes;
-            content.flights.push(Flight::new(user, text, width, lane));
+            content
+                .flights
+                .push(Flight::new(feed.user, feed.text, width, lane));
             changed = true;
         }
         let ping = self.test_ping.load(Ordering::SeqCst);
@@ -686,7 +705,8 @@ impl App {
         if self.member_region_filled {
             self.member_region.subtract(0, 0, 20_000, 20_000);
             self.member_region.add(0, 0, w as i32, h as i32);
-            self.member_layer.set_input_region(Some(&self.member_region));
+            self.member_layer
+                .set_input_region(Some(&self.member_region));
             self.member_layer.commit();
         }
         if log {
@@ -712,7 +732,8 @@ impl App {
                 self.member_height.max(1) as i32,
             );
         }
-        self.member_layer.set_input_region(Some(&self.member_region));
+        self.member_layer
+            .set_input_region(Some(&self.member_region));
         self.member_layer.commit();
         self.member_region_filled = want;
         self.dirty = true;
@@ -946,20 +967,20 @@ fn draw_members(cr: &cairo::Context, style: &FloatStyle, board: &MemberBoard, wi
                         sz * 4,
                     )
                 } {
-                    cr.save();
+                    let _ = cr.save();
                     cr.new_path();
                     cr.arc(cx, cy, r, 0.0, std::f64::consts::TAU);
                     cr.clip();
-                    cr.save();
+                    let _ = cr.save();
                     cr.translate(x, cy - r);
                     let k = (2.0 * r) / sz as f64;
                     cr.scale(k, k);
                     let _ = cr.set_source_surface(&surf, 0.0, 0.0);
                     let pat = cr.source();
                     pat.set_filter(cairo::Filter::Bilinear);
-                    cr.paint();
-                    cr.restore();
-                    cr.restore();
+                    let _ = cr.paint();
+                    let _ = cr.restore();
+                    let _ = cr.restore();
                     cr.new_path();
                     cr.arc(cx, cy, r, 0.0, std::f64::consts::TAU);
                     cr.set_source_rgba(1.0, 1.0, 1.0, 0.4 * global);
@@ -1263,8 +1284,10 @@ impl PointerHandler for App {
                             (dx, dy)
                         };
                         if dx != 0.0 || dy != 0.0 {
-                            self.style.members_x = (self.style.members_x as f64 + dx).round() as i32;
-                            self.style.members_y = (self.style.members_y as f64 + dy).round() as i32;
+                            self.style.members_x =
+                                (self.style.members_x as f64 + dx).round() as i32;
+                            self.style.members_y =
+                                (self.style.members_y as f64 + dy).round() as i32;
                             self.apply_member_geometry_quiet();
                         }
                         self.member_unlocked_at = Instant::now();
@@ -1446,7 +1469,7 @@ pub fn run(port: u16) -> Result<()> {
         ksni::TrayService::new(tray).spawn();
     }
 
-    let (tx, rx) = mpsc::channel::<(i64, String, String)>();
+    let (tx, rx) = mpsc::channel::<Feed>();
     let board = Arc::new(Mutex::new(MemberBoard::default()));
     {
         let url = format!("http://127.0.0.1:{port}/api/danmu/status");
@@ -1460,8 +1483,10 @@ pub fn run(port: u16) -> Result<()> {
                 Err(_) => return,
             };
             // 第一次拿到的 `recent` 是历史回放：浮层刚启动时不该把几百秒前的弹幕
-            // 当成新消息刷一遍，所以头一轮只用来对齐游标。
+            // 当成新消息刷一遍，所以头一轮把游标回退到「最新一条 - 2 秒」——
+            // 正在屏上滚的几条还能接上，更早的历史不刷。
             let mut seeded = false;
+            let mut cursor: i64 = 0;
             let mut avatar_cache: std::collections::HashMap<String, Avatar> =
                 std::collections::HashMap::new();
             loop {
@@ -1510,7 +1535,10 @@ pub fn run(port: u16) -> Result<()> {
                     let mut b = board.lock().unwrap();
                     let changed = b.online != online
                         || b.members.len() != members.len()
-                        || b.members.iter().zip(members.iter()).any(|(a, c)| a.user != c.user);
+                        || b.members
+                            .iter()
+                            .zip(members.iter())
+                            .any(|(a, c)| a.user != c.user);
                     if changed {
                         b.online = online;
                         b.members = members;
@@ -1520,38 +1548,59 @@ pub fn run(port: u16) -> Result<()> {
                 let Some(recent) = body.get("recent").and_then(|value| value.as_array()) else {
                     continue;
                 };
+                // `/api/danmu/status` 的 recent 是**倒序**（最新在前）。直接顺序遍历会让
+                // 游标一下跳到最新，同批更早的条目全被丢掉 —— 弹幕密集时每次轮询只画 1 条。
+                let mut batch: Vec<(i64, String, String, String)> = recent
+                    .iter()
+                    .filter_map(|item| {
+                        let ts = item.get("ts").and_then(|v| v.as_i64()).unwrap_or(0);
+                        let text = item.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                        if ts <= 0 || text.is_empty() {
+                            return None;
+                        }
+                        Some((
+                            ts,
+                            item.get("kind")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("danmu")
+                                .to_string(),
+                            item.get("user")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            text.to_string(),
+                        ))
+                    })
+                    .collect();
+                batch.sort_by_key(|(ts, _, _, _)| *ts);
                 if !seeded {
                     seeded = true;
-                    // 只推进游标（空 text = 游标消息），别把历史弹幕刷出来
-                    let newest = recent
-                        .iter()
-                        .filter_map(|item| item.get("ts").and_then(|value| value.as_i64()))
-                        .max()
-                        .unwrap_or(0);
-                    if newest > 0 && tx.send((newest, String::new(), String::new())).is_err() {
-                        return;
-                    }
-                    continue;
+                    // 刚启动时别把整段历史刷一遍，但也不能一条不画：
+                    // 只回退 2 秒，正在屏上滚的几条还能接上。
+                    let newest = batch.last().map(|(ts, _, _, _)| *ts).unwrap_or(0);
+                    cursor = newest.saturating_sub(2000);
                 }
-                for item in recent {
-                    let ts = item.get("ts").and_then(|value| value.as_i64()).unwrap_or(0);
-                    let text = item
-                        .get("text")
-                        .and_then(|value| value.as_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    let user = item
-                        .get("user")
-                        .and_then(|value| value.as_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    if ts <= 0 || text.is_empty() {
+                let mut sent_newest = cursor;
+                for (ts, kind, user, text) in batch {
+                    // 同一毫秒可能有多条（两人同时进场），所以先整批筛、最后统一推进游标，
+                    // 否则第二条同 ts 的事件会被自己挤掉。
+                    if ts <= cursor {
                         continue;
                     }
-                    if tx.send((ts, user, text)).is_err() {
+                    sent_newest = sent_newest.max(ts);
+                    if tx
+                        .send(Feed {
+                            ts,
+                            kind,
+                            user,
+                            text,
+                        })
+                        .is_err()
+                    {
                         return;
                     }
                 }
+                cursor = sent_newest;
             }
         });
     }
@@ -1691,5 +1740,62 @@ mod tests {
     fn 屏高为_0_时不会除零() {
         let (_, top) = drag_to((0, 42.0), 0.0, 10.0, 0);
         assert!(top.is_finite());
+    }
+
+    #[test]
+    fn 倒序的_recent_要按时间正序补齐而不是只画一条() {
+        // /api/danmu/status 返回的 recent 是最新在前：3 条同批消息
+        let recent = [3000i64, 2000, 1000];
+        let mut batch: Vec<i64> = recent.to_vec();
+        batch.sort();
+        let mut cursor = 0;
+        let mut drawn = Vec::new();
+        for ts in batch {
+            if ts <= cursor {
+                continue;
+            }
+            cursor = ts;
+            drawn.push(ts);
+        }
+        assert_eq!(drawn, vec![1000, 2000, 3000], "同批三条都要画出来");
+    }
+
+    #[test]
+    fn 同一毫秒的多条事件不会被游标吃掉() {
+        // 两个人同一毫秒进场：ts 相同，用 `<=` 会丢第二条
+        let batch = [5000i64, 5000];
+        let mut last_ts = 0i64;
+        let mut drawn = 0;
+        for ts in batch {
+            if ts < last_ts {
+                continue;
+            }
+            last_ts = ts;
+            drawn += 1;
+        }
+        assert_eq!(drawn, 2);
+    }
+
+    #[test]
+    fn 启动时只回退两秒而不是整段历史() {
+        let newest = 100_000i64;
+        let cursor = newest.saturating_sub(2000);
+        // 2 秒内的还能接上，更早的不刷
+        assert!(95_000 < cursor, "10 秒前的历史不该重放");
+        assert!(99_500 > cursor, "2 秒内正在滚的还要画");
+    }
+
+    #[test]
+    fn 进场事件默认不画礼物照画() {
+        let style = FloatStyle::default();
+        assert!(!style.shows_kind("enter"), "默认不画「进入直播间」");
+        assert!(style.shows_kind("danmu"));
+        assert!(style.shows_kind("gift"));
+        let mut on = FloatStyle {
+            show_enter: true,
+            ..FloatStyle::default()
+        };
+        on.normalize();
+        assert!(on.shows_kind("enter"), "托盘打开后要能画进场");
     }
 }

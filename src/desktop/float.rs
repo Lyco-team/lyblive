@@ -15,6 +15,8 @@ use gtk::cairo;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 
+use crate::desktop::float_style::FloatStyle;
+
 /// 一条正在飞行的弹幕
 struct Flight {
     user: String,
@@ -108,7 +110,7 @@ pub fn run(port: u16) -> Result<()> {
     }));
 
     // 后台轮询新弹幕
-    let (tx, rx) = mpsc::channel::<(i64, String, String)>();
+    let (tx, rx) = mpsc::channel::<(i64, String, String, String)>();
     {
         let url = format!("http://127.0.0.1:{port}/api/danmu/status");
         thread::spawn(move || {
@@ -119,6 +121,7 @@ pub fn run(port: u16) -> Result<()> {
                 Ok(client) => client,
                 Err(_) => return,
             };
+            let mut cursor: i64 = 0;
             loop {
                 thread::sleep(Duration::from_millis(POLL_MS));
                 let Ok(resp) = client.get(&url).send() else {
@@ -130,22 +133,37 @@ pub fn run(port: u16) -> Result<()> {
                 let Some(recent) = body.get("recent").and_then(|v| v.as_array()) else {
                     continue;
                 };
-                for item in recent {
-                    let ts = item.get("ts").and_then(|v| v.as_i64()).unwrap_or(0);
-                    let text = item
-                        .get("text")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    let user = item
-                        .get("user")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    if ts <= 0 || text.is_empty() {
+                // recent 是倒序（最新在前）：先收集、按时间正序排好，再整批送出去，
+                // 否则游标一跳就把同批更早的条目全丢了。
+                let mut batch: Vec<(i64, String, String, String)> = recent
+                    .iter()
+                    .filter_map(|item| {
+                        let ts = item.get("ts").and_then(|v| v.as_i64()).unwrap_or(0);
+                        let text = item.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                        if ts <= 0 || text.is_empty() {
+                            return None;
+                        }
+                        Some((
+                            ts,
+                            item.get("kind")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("danmu")
+                                .to_string(),
+                            item.get("user")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            text.to_string(),
+                        ))
+                    })
+                    .collect();
+                batch.sort_by_key(|(ts, _, _, _)| *ts);
+                for (ts, kind, user, text) in batch {
+                    if ts <= cursor {
                         continue;
                     }
-                    if tx.send((ts, user, text)).is_err() {
+                    cursor = ts;
+                    if tx.send((ts, kind, user, text)).is_err() {
                         return;
                     }
                 }
@@ -156,14 +174,20 @@ pub fn run(port: u16) -> Result<()> {
     // 消费新消息（在主线程里）
     {
         let state = state.clone();
+        // X11 回退路径不读托盘样式（tray 的 style_enabled = false），进场开关只读一次
+        let show_enter = FloatStyle::load().show_enter;
         glib::timeout_add_local(Duration::from_millis(200), move || {
-            while let Ok((ts, user, text)) = rx.try_recv() {
+            while let Ok((ts, kind, user, text)) = rx.try_recv() {
                 let mut st = state.borrow_mut();
-                if ts <= st.last_ts {
+                if ts < st.last_ts {
                     continue;
                 }
                 st.last_ts = ts;
-                eprintln!("lyblive float: +1 user={user} text={text}");
+                // 进场事件按样式过滤，避免「进入直播间」把真弹幕挤出轨道
+                if kind == "enter" && !show_enter {
+                    continue;
+                }
+                eprintln!("lyblive float: +1 kind={kind} user={user} text={text}");
                 let lane = st.flights.len() % st.lanes;
                 let start_x = st.width as f64;
                 st.flights.push(Flight {

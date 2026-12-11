@@ -97,6 +97,9 @@ pub struct FloatStyle {
     pub locked: bool,
     /// 水平偏移（逻辑像素）：拖动时改它，文字以屏宽中心 + 偏移为居中点
     pub offset_x: i32,
+    /// 是否把「XX 进入直播间」也画上屏。默认关：一场直播进场能到几百条，
+    /// 弹幕只有十几条，混在一起等于把真正的弹幕挤掉。
+    pub show_enter: bool,
     /// 是否显示浮层顶部「在线人数 + 成员头像」一行（托盘可开关，默认关）
     pub show_members: bool,
     /// 在线成员面板左上角位置（逻辑像素），拖动时改它
@@ -123,6 +126,7 @@ impl Default for FloatStyle {
             hold_ms: 6000,
             locked: true,
             offset_x: 0,
+            show_enter: false,
             show_members: false,
             members_x: 24,
             members_y: 96,
@@ -199,6 +203,17 @@ impl FloatStyle {
         self.mode == MODE_LYRICS
     }
 
+    /// 这条事件要不要画上屏。
+    ///
+    /// 进场事件默认过滤：`recent` 里 50 条可能全是「进入直播间」，弹幕一条没有，
+    /// 混着画等于把真正的弹幕挤出轨道。礼物照画（观众看得见的东西）。
+    pub fn shows_kind(&self, kind: &str) -> bool {
+        match kind {
+            "enter" => self.show_enter,
+            _ => true,
+        }
+    }
+
     /// 当前字体对应的 pango family；默认预设返回 None（用系统默认字体）。
     pub fn family(&self) -> Option<&'static str> {
         match family_of(&self.font) {
@@ -218,15 +233,6 @@ impl FloatStyle {
     /// 一行占多高：字号 * 1.5，给描边和行距留余量。
     pub fn line_height(&self) -> i32 {
         ((self.font_size as f64) * 1.5).round() as i32
-    }
-
-    /// 成员头像那一行占的高度（不显示时为 0）。
-    pub fn members_height(&self) -> i32 {
-        if self.show_members {
-            self.line_height()
-        } else {
-            0
-        }
     }
 
     /// 悬浮层表面高度：歌词模式按显示行数算，跑马灯模式按轨道数算；

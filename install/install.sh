@@ -94,18 +94,25 @@ if [ "$os" = "Linux" ] && [ "${LYBLIVE_FLOAT:-0}" = "1" ]; then
     cat > "$unit_dir/lyblive-float.service" <<EOF
 [Unit]
 Description=lyblive 悬浮弹幕层 + 托盘
-After=network-online.target
+After=graphical-session.target
+After=lyblive.service
+PartOf=graphical-session.target
+Wants=lyblive.service
 
 [Service]
+Type=simple
 Environment=GDK_BACKEND=x11
-Environment=DISPLAY=${DISPLAY:-:0}
 Environment=LYBLIVE_PORT=8768
+Environment=DISPLAY=${DISPLAY:-:0}
 ExecStart=$BIN_DIR/lyblive --float
-Restart=on-failure
+# 悬浮层本来就该一直在：干净退出也要拉回来，否则会静默消失好几天
+Restart=always
 RestartSec=5
+StandardOutput=append:/tmp/lyblive-float.log
+StandardError=append:/tmp/lyblive-float.log
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target
 EOF
     echo "==> 已写入 $unit_dir/lyblive-float.service"
     systemctl --user daemon-reload || true
