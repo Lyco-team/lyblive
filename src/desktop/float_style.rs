@@ -100,6 +100,9 @@ pub struct FloatStyle {
     /// 是否把「XX 进入直播间」也画上屏。默认关：一场直播进场能到几百条，
     /// 弹幕只有十几条，混在一起等于把真正的弹幕挤掉。
     pub show_enter: bool,
+    /// 成员窗的数据来源：true = 只显示高能榜在线观众（B 站 wss 唯一能拿到的
+    /// 「当前在线」近似源）；false = 显示进过房间的历史成员。默认 false。
+    pub show_online_only: bool,
     /// 是否显示浮层顶部「在线人数 + 成员头像」一行（托盘可开关，默认关）
     pub show_members: bool,
     /// 在线成员面板左上角位置（逻辑像素），拖动时改它
@@ -127,6 +130,7 @@ impl Default for FloatStyle {
             locked: true,
             offset_x: 0,
             show_enter: false,
+            show_online_only: false,
             show_members: false,
             members_x: 24,
             members_y: 96,
