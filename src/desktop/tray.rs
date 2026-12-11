@@ -222,6 +222,19 @@ impl ksni::Tray for Tray {
             }
             .into(),
             StandardItem {
+                label: if style.show_enter {
+                    "进场提示：已显示（点击隐藏）".into()
+                } else {
+                    "进场提示：已隐藏（点击显示「XX 进入直播间」）".into()
+                },
+                visible: self.style_enabled,
+                activate: Box::new(|this: &mut Self| {
+                    this.patch(|style| style.show_enter = !style.show_enter);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
                 label: if style.show_members {
                     "在线成员：已显示（点击隐藏）".into()
                 } else {
