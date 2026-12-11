@@ -68,8 +68,6 @@ const FADE_IN_MS: i64 = 160;
 const FADE_OUT_MS: i64 = 600;
 /// 解锁（可拖动）之后多久没动静就自动锁回穿透，避免忘了锁导致点不到下面的窗口
 const AUTO_LOCK: Duration = Duration::from_secs(45);
-/// 成员小窗解锁后的空闲锁回时间：给得更宽，方便慢慢挪到想要的位置。
-const MEMBER_AUTO_LOCK: Duration = Duration::from_secs(180);
 /// 屏幕尺寸未知时的兜底（1440x900 = 本机 eDP-1 的逻辑尺寸）
 const FALLBACK_SCREEN: (i32, i32) = (1440, 900);
 
@@ -238,7 +236,6 @@ struct App {
     member_region: wl_region::WlRegion,
     member_region_filled: bool,
     member_drag: Option<MemberDrag>,
-    member_unlocked_at: Instant,
 }
 
 /// 一次拖动：记下按下的位置和当时的样式值，移动时按增量算新值。
@@ -313,7 +310,6 @@ impl App {
             self.sync_member_region();
         }
         self.maybe_auto_lock();
-        self.maybe_auto_lock_member();
         if self.width == 0 || self.height == 0 {
             return;
         }
@@ -665,7 +661,6 @@ impl App {
             "lyblive float: 成员窗拖动结束 @ ({}, {})",
             self.style.members_x, self.style.members_y
         );
-        self.member_unlocked_at = Instant::now();
     }
 
     /// 解锁后长时间没人动就锁回穿透：忘了锁会让人以为「鼠标坏了」。
@@ -680,21 +675,6 @@ impl App {
         self.sync_input_region();
         if let Err(err) = self.style.save() {
             eprintln!("lyblive float: 保存样式失败: {err}");
-        }
-    }
-
-    /// 成员窗解锁后长时间没动也自动锁回穿透（独立于主弹幕带的锁定）。
-    fn maybe_auto_lock_member(&mut self) {
-        if self.style.members_locked || self.member_drag.is_some() {
-            return;
-        }
-        if self.member_unlocked_at.elapsed() < MEMBER_AUTO_LOCK {
-            return;
-        }
-        self.style.members_locked = true;
-        self.sync_member_region();
-        if let Err(err) = self.style.save() {
-            eprintln!("lyblive float: 保存成员窗样式失败: {err}");
         }
     }
 
@@ -799,14 +779,8 @@ impl App {
         let style = FloatStyle::load();
         if style != self.style {
             let mode_changed = style.is_lyrics() != self.style.is_lyrics();
-            let was_member_locked = self.style.members_locked;
             let was_locked = self.style.locked;
             self.style = style;
-            // 从「锁定」切到「可拖动」时重置空闲计时，否则托盘/文件解锁后
-            // 会因 member_unlocked_at 仍是启动那一刻而下一帧立刻又被自动锁回去。
-            if was_member_locked && !self.style.members_locked {
-                self.member_unlocked_at = Instant::now();
-            }
             if was_locked && !self.style.locked {
                 self.unlocked_at = Instant::now();
             }
@@ -1322,11 +1296,7 @@ impl PointerHandler for App {
                                 self.style.members_y as f64 + event.position.1,
                             ),
                         });
-                        self.member_unlocked_at = Instant::now();
                         eprintln!("lyblive float: 开始拖动成员窗");
-                    }
-                    PointerEventKind::Enter { .. } => {
-                        self.member_unlocked_at = Instant::now();
                     }
                     PointerEventKind::Motion { .. } => {
                         let (dx, dy) = {
@@ -1350,7 +1320,6 @@ impl PointerHandler for App {
                                 (self.style.members_y as f64 + dy).round() as i32;
                             self.apply_member_geometry_quiet();
                         }
-                        self.member_unlocked_at = Instant::now();
                     }
                     PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
                         self.finish_member_drag();
@@ -1686,7 +1655,6 @@ pub fn run(port: u16) -> Result<()> {
         member_region,
         member_region_filled: false,
         member_drag: None,
-        member_unlocked_at: Instant::now(),
     };
     // 输出信息在第一轮 roundtrip 后就有了；此时补一次真实布局（换外屏/缩放也能对上）
     app.screen = app.screen_size();
