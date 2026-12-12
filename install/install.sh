@@ -108,6 +108,8 @@ ExecStart=$BIN_DIR/lyblive --float
 # 悬浮层本来就该一直在：干净退出也要拉回来，否则会静默消失好几天
 Restart=always
 RestartSec=5
+# 但用户从托盘「退出悬浮层」用专用码 3 退出，不该被立刻拉起（否则关不掉）
+RestartPreventExitStatus=3
 StandardOutput=append:/tmp/lyblive-float.log
 StandardError=append:/tmp/lyblive-float.log
 

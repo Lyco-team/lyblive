@@ -1376,7 +1376,9 @@ impl ShmHandler for App {
 
 impl LayerShellHandler for App {
     fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _layer: &LayerSurface) {
-        std::process::exit(0);
+        // 合成器把 layer surface 关掉（用户主动关）→ 按用户退出处理，
+        // 用专用码退出，避免 systemd `Restart=always` 又把它拉起来。
+        std::process::exit(crate::desktop::tray::EXIT_USER_QUIT);
     }
 
     fn configure(
