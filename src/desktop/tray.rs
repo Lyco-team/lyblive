@@ -12,6 +12,13 @@ use crate::desktop::float_style::{
     POSITION_PRESETS, SIZE_PRESETS, STROKE_PRESETS,
 };
 
+/// 用户主动「退出悬浮层」时用的退出码。
+///
+/// unit 是 `Restart=always`（为了让崩溃/意外干净退出也能自动恢复），
+/// 但用户主动退出不该被立刻拉起。systemd 的 `RestartPreventExitStatus=`
+/// 列了这个码，所以用它退出 = 真正关掉；其它退出码仍会被拉起。
+pub const EXIT_USER_QUIT: i32 = 3;
+
 pub struct Tray {
     pub visible: Arc<AtomicBool>,
     /// X11 回退路径的鼠标穿透开关。Wayland 路径改用样式里的 `locked`：
@@ -352,7 +359,7 @@ impl ksni::Tray for Tray {
             .into(),
             StandardItem {
                 label: "退出 lyblive 悬浮层".into(),
-                activate: Box::new(|_: &mut Self| std::process::exit(0)),
+                activate: Box::new(|_: &mut Self| std::process::exit(EXIT_USER_QUIT)),
                 ..Default::default()
             }
             .into(),
