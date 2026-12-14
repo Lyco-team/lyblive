@@ -338,8 +338,7 @@ pub fn run(port: u16) -> Result<()> {
             style_enabled: false,
             port,
         };
-        let service = ksni::TrayService::new(tray);
-        service.spawn();
+        crate::desktop::tray::spawn_tray(tray);
     }
     {
         let visible = visible.clone();

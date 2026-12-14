@@ -36,7 +36,7 @@ calloop = { version = "0.13", optional = true }
 cairo-rs = { version = "0.18", optional = true }
 pango = { version = "0.18", optional = true }
 pangocairo = { version = "0.18", optional = true }
-ksni = { version = "0.2", optional = true }
+ksni = { version = "0.3", features = ["blocking"], optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 urlencoding = "2"
 futures-util = "0.3"
