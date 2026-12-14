@@ -1498,7 +1498,7 @@ pub fn run(port: u16) -> Result<()> {
             style_enabled: true,
             port,
         };
-        ksni::TrayService::new(tray).spawn();
+        crate::desktop::tray::spawn_tray(tray);
     }
 
     let (tx, rx) = mpsc::channel::<Feed>();

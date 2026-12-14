@@ -32,6 +32,24 @@ pub struct Tray {
     pub port: u16,
 }
 
+/// 托盘只用来给用户点「退出 / 切换样式」——它挂了不该带走浮层本体。
+///
+/// 旧版严格 ksni 0.2 的 `spawn()` 在内部 `run().unwrap()`：会话刚启动时
+/// `StatusNotifierWatcher` 还没应答（或没起）就会 panic 掉托盘线程，浮层照常显示
+/// 但永远没有托盘图标、也关不掉。所以这里：
+/// - `assume_sni_available(true)`：watcher 暂不可用时等它上线，而不是直接报错；
+/// - 失败只打日志，进程继续跑；watcher 恢复后由 ksni 自动重新注册。
+pub fn spawn_tray(tray: Tray) -> Option<ksni::blocking::Handle<Tray>> {
+    use ksni::blocking::TrayMethods as _;
+    match tray.assume_sni_available(true).spawn() {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            eprintln!("lyblive float: 托盘启动失败（浮层不受影响）: {err}");
+            None
+        }
+    }
+}
+
 impl Tray {
     /// 托盘只负责读改写文件；绘制线程自己盯着 mtime，两边不用共享锁。
     fn patch(&self, change: impl FnOnce(&mut FloatStyle)) {
@@ -144,7 +162,7 @@ impl Tray {
 fn radio(
     selected: usize,
     labels: Vec<String>,
-    apply: impl Fn(&mut Tray, usize) + 'static,
+    apply: impl Fn(&mut Tray, usize) + Send + 'static,
 ) -> ksni::MenuItem<Tray> {
     RadioGroup {
         selected,
